@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureOptions, ViewportCommand};
 use pdf_core::layout::{self, ViewMode, ZoomMode};
-use pdf_core::{DocId, EditOp, PdfError, Point, Rotation};
+use pdf_core::{CreateSpec, DocId, EditOp, PdfError, Point, Rotation};
 use pdf_engine_pdfium::{Engine, Event, Request};
 
 use crate::commands::Command;
@@ -26,6 +26,7 @@ pub struct ReaderApp {
     pub tabs: Vec<DocTab>,
     pub active: usize,
     next_id: u64,
+    untitled_count: u32,
     pub settings: Settings,
     pub tool: Tool,
     pub dialog: Option<Dialog>,
@@ -73,6 +74,7 @@ impl ReaderApp {
             tabs: Vec::new(),
             active: 0,
             next_id: 1,
+            untitled_count: 0,
             settings,
             tool: Tool::Select,
             dialog: None,
@@ -101,8 +103,15 @@ impl ReaderApp {
             Vec::new()
         };
         let active = app.settings.session_active;
+        // Images and text files given on the command line ("Open with") go to Create PDF.
+        let (create, files): (Vec<PathBuf>, Vec<PathBuf>) = files
+            .into_iter()
+            .partition(|p| crate::create::is_creatable(p));
         for f in files.iter().chain(restore.iter()) {
             app.open_path(f.clone());
+        }
+        if !create.is_empty() {
+            app.create_dialog_with(&create);
         }
         if files.is_empty() && !restore.is_empty() {
             app.active = active.min(app.tabs.len().saturating_sub(1));
@@ -156,7 +165,11 @@ impl ReaderApp {
 
     pub fn open_path(&mut self, path: PathBuf) {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
-        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_ref() == Some(&path))
+        {
             self.active = i;
             return;
         }
@@ -181,13 +194,66 @@ impl ReaderApp {
         });
     }
 
+    /// Opens a new, unsaved tab built from `spec` by the engine.
+    pub fn create(&mut self, spec: CreateSpec) {
+        if self.engine.is_none() {
+            let msg = self.engine_error.clone().unwrap_or_default();
+            self.dialog = Some(Dialog::error("PDF engine unavailable", msg));
+            return;
+        }
+        let id = DocId(self.next_id);
+        self.next_id += 1;
+        let tab = DocTab::new_untitled(
+            id,
+            spec.title.clone(),
+            self.settings.default_zoom,
+            self.settings.default_view,
+        );
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        self.send(Request::Create { id, spec });
+    }
+
+    pub fn next_untitled_title(&mut self) -> String {
+        self.untitled_count += 1;
+        format!("Untitled {}", self.untitled_count)
+    }
+
+    /// Shows the Create PDF dialog with `paths` added (to the open one, if any).
+    pub fn create_dialog_with(&mut self, paths: &[PathBuf]) {
+        let mut added = Vec::new();
+        let mut errors = Vec::new();
+        for p in paths {
+            match crate::create::source_from_file(p) {
+                Ok(item) => added.push(item),
+                Err(e) => errors.push(e),
+            }
+        }
+        let error = (!errors.is_empty()).then(|| errors.join("\n"));
+        if let Some(Dialog::CreatePdf {
+            items, error: e, ..
+        }) = &mut self.dialog
+        {
+            items.extend(added);
+            if error.is_some() {
+                *e = error;
+            }
+            return;
+        }
+        let mut dialog = Dialog::create_pdf(self, added);
+        if let Dialog::CreatePdf { error: e, .. } = &mut dialog {
+            *e = error;
+        }
+        self.dialog = Some(dialog);
+    }
+
     pub fn open_dialog(&mut self) {
         let mut dlg = rfd::FileDialog::new()
             .add_filter("PDF documents", &["pdf"])
             .add_filter("All files", &["*"]);
         if let Some(dir) = self
             .tab()
-            .and_then(|t| t.path.parent().map(Path::to_path_buf))
+            .and_then(|t| t.path.as_deref()?.parent().map(Path::to_path_buf))
         {
             dlg = dlg.set_directory(dir);
         }
@@ -199,9 +265,11 @@ impl ReaderApp {
     }
 
     fn remember_tab(&mut self, i: usize) {
-        if let Some(t) = self.tabs.get(i).filter(|t| t.is_loaded()) {
+        if let Some(t) = self.tabs.get(i).filter(|t| t.is_loaded())
+            && let Some(path) = t.path.clone()
+        {
             let mem = DocMemory {
-                path: t.path.clone(),
+                path,
                 page: t.current_page,
                 zoom: t.zoom,
                 view: t.view,
@@ -227,22 +295,47 @@ impl ReaderApp {
 
     pub fn save_as_dialog(&mut self) {
         let Some(tab) = self.tab() else { return };
-        let mut dlg = rfd::FileDialog::new()
-            .add_filter("PDF documents", &["pdf"])
-            .set_file_name(&tab.title);
-        if let Some(dir) = tab.path.parent() {
-            dlg = dlg.set_directory(dir);
-        }
-        if let Some(mut path) = dlg.save_file() {
-            if path.extension().is_none() {
-                path.set_extension("pdf");
-            }
-            let id = tab.id;
+        let id = tab.id;
+        if let Some(path) = Self::pick_save_path(tab) {
             self.send(Request::Save {
                 id,
                 path: Some(path),
             });
         }
+    }
+
+    /// Asks where to save `tab`; `None` if the user cancelled.
+    pub fn pick_save_path(tab: &DocTab) -> Option<PathBuf> {
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("PDF documents", &["pdf"])
+            .set_file_name(&tab.title);
+        if let Some(dir) = tab.path.as_deref().and_then(Path::parent) {
+            dlg = dlg.set_directory(dir);
+        }
+        let mut path = dlg.save_file()?;
+        if path.extension().is_none() {
+            path.set_extension("pdf");
+        }
+        Some(path)
+    }
+
+    /// Saves `tab` in place, or asks for a location if it was never saved.
+    /// Returns `false` if the user cancelled the file dialog.
+    pub fn save_tab(&mut self, i: usize) -> bool {
+        let Some(t) = self.tabs.get(i) else {
+            return true;
+        };
+        let id = t.id;
+        let path = if t.path.is_some() {
+            None
+        } else {
+            match Self::pick_save_path(t) {
+                Some(p) => Some(p),
+                None => return false,
+            }
+        };
+        self.send(Request::Save { id, path });
+        true
     }
 
     pub fn reading_mode(&self) -> pdf_engine_pdfium::RenderMode {
@@ -278,7 +371,7 @@ impl ReaderApp {
                     .tabs
                     .iter()
                     .find(|t| t.id == id)
-                    .and_then(|t| self.settings.memory_for(&t.path).cloned());
+                    .and_then(|t| self.settings.memory_for(t.path.as_deref()?).cloned());
                 let Some(tab) = self.tab_by_id(id) else {
                     return;
                 };
@@ -288,14 +381,21 @@ impl ReaderApp {
                 if let Some(m) = mem {
                     tab.scroll_to_page(m.page.min(pages.saturating_sub(1)));
                 }
-                let path = tab.path.clone();
-                self.settings.add_recent(&path);
+                if let Some(path) = tab.path.clone() {
+                    self.settings.add_recent(&path);
+                }
             }
             Event::OpenFailed { id, error } => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
                     return;
                 };
-                let path = self.tabs[i].path.clone();
+                let Some(path) = self.tabs[i].path.clone() else {
+                    // A document being created: drop the tab and explain why.
+                    self.tabs.remove(i);
+                    self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                    self.toast_error(format!("Could not create the PDF: {error}"));
+                    return;
+                };
                 match error {
                     PdfError::PasswordRequired | PdfError::WrongPassword => {
                         self.dialog = Some(Dialog::Password {
@@ -466,7 +566,7 @@ impl ReaderApp {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                tab.path = path.clone();
+                tab.path = Some(path.clone());
                 tab.modified_on_disk = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
                 self.settings.add_recent(&path);
                 self.toast(format!("Saved {}", path.display()));
@@ -550,7 +650,9 @@ impl ReaderApp {
                 }
             }
             Save => {
-                if let Some(id) = id {
+                if self.tab().is_some_and(|t| t.path.is_none()) {
+                    self.save_as_dialog();
+                } else if let Some(id) = id {
                     self.send(Request::Save { id, path: None });
                 }
             }
@@ -760,13 +862,37 @@ impl ReaderApp {
                 })
             }
             MergeFiles => self.merge_dialog(),
+            NewBlank => {
+                let style = self.settings.create.style;
+                let items = vec![crate::create::SourceItem::blank(1, style)];
+                self.dialog = Some(Dialog::create_pdf(self, items));
+            }
+            CreateFromFiles => {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .add_filter("PDFs, images and text", &crate::create::all_extensions())
+                    .add_filter("All files", &["*"])
+                    .pick_files()
+                {
+                    self.create_dialog_with(&paths);
+                }
+            }
+            CreateFromClipboard => match crate::create::source_from_clipboard() {
+                Ok(item) => {
+                    let o = self.settings.create;
+                    let spec = CreateSpec {
+                        title: self.next_untitled_title(),
+                        setup: o.setup,
+                        image_fit: o.image_fit,
+                        text_size: o.text_size,
+                        sources: vec![item.source],
+                    };
+                    self.create(spec);
+                }
+                Err(e) => self.toast(e),
+            },
             ExportPng => {
                 let Some(t) = self.tab() else { return };
-                let stem = t
-                    .path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let stem = t.stem();
                 if let Some(dest) = rfd::FileDialog::new()
                     .add_filter("PNG image", &["png"])
                     .set_file_name(format!("{stem}-page{}.png", page + 1))
@@ -927,7 +1053,10 @@ impl ReaderApp {
             self.toast("Save the document before printing so the printout includes your changes");
             return;
         }
-        let path = t.path.clone();
+        let Some(path) = t.path.clone() else {
+            self.toast("Save the document before printing");
+            return;
+        };
         if let Err(e) = crate::platform::print_file(&path) {
             self.toast_error(format!("Printing failed: {e}"));
         }
@@ -943,7 +1072,8 @@ impl ReaderApp {
         let mut reload = Vec::new();
         let mut notices = Vec::new();
         for t in &mut self.tabs {
-            let Ok(m) = std::fs::metadata(&t.path).and_then(|m| m.modified()) else {
+            let Some(path) = &t.path else { continue };
+            let Ok(m) = std::fs::metadata(path).and_then(|m| m.modified()) else {
                 continue;
             };
             if t.modified_on_disk.is_some_and(|old| old != m) {
@@ -1020,8 +1150,14 @@ impl ReaderApp {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
-        for p in dropped {
+        let (create, open): (Vec<PathBuf>, Vec<PathBuf>) = dropped
+            .into_iter()
+            .partition(|p| crate::create::is_creatable(p));
+        for p in open {
             self.open_path(p);
+        }
+        if !create.is_empty() {
+            self.create_dialog_with(&create);
         }
     }
 
@@ -1118,7 +1254,7 @@ impl eframe::App for ReaderApp {
         for i in 0..self.tabs.len() {
             self.remember_tab(i);
         }
-        self.settings.session = self.tabs.iter().map(|t| t.path.clone()).collect();
+        self.settings.session = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         self.settings.session_active = self.active;
         eframe::set_value(storage, STORAGE_KEY, &self.settings);
     }

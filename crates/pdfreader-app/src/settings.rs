@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use pdf_core::layout::{ViewMode, ZoomMode};
-use pdf_core::{Color, TextStyle};
+use pdf_core::{Color, ImageFit, PageSetup, PaperStyle, TextStyle};
 use serde::{Deserialize, Serialize};
 
 pub const STORAGE_KEY: &str = "pdfreader.settings.v1";
@@ -82,6 +82,27 @@ impl Default for ToolDefaults {
     }
 }
 
+/// Last choices in the Create PDF dialog.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CreateDefaults {
+    pub setup: PageSetup,
+    pub image_fit: ImageFit,
+    pub style: PaperStyle,
+    pub text_size: f32,
+}
+
+impl Default for CreateDefaults {
+    fn default() -> Self {
+        Self {
+            setup: PageSetup::default(),
+            image_fit: ImageFit::FitToPage,
+            style: PaperStyle::Plain,
+            text_size: 10.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -99,6 +120,7 @@ pub struct Settings {
     pub session_active: usize,
     pub tools: ToolDefaults,
     pub author_name: String,
+    pub create: CreateDefaults,
 }
 
 impl Default for Settings {
@@ -120,6 +142,7 @@ impl Default for Settings {
             author_name: std::env::var("USERNAME")
                 .or_else(|_| std::env::var("USER"))
                 .unwrap_or_default(),
+            create: CreateDefaults::default(),
         }
     }
 }

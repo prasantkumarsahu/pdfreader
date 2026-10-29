@@ -5,6 +5,7 @@
 //! [`Event`]s; nothing PDFium-specific leaks across this boundary.
 
 mod convert;
+mod create;
 mod edit;
 mod extract;
 mod lopdf_ops;
@@ -16,7 +17,8 @@ use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use pdf_core::{
-    AnnotationInfo, DocId, DocInfo, EditOp, PageDetail, PdfError, SearchHit, SearchOptions,
+    AnnotationInfo, CreateSpec, DocId, DocInfo, EditOp, PageDetail, PdfError, SearchHit,
+    SearchOptions,
 };
 use pdfium_render::prelude::*;
 
@@ -49,6 +51,11 @@ pub enum Request {
         id: DocId,
         path: PathBuf,
         password: Option<String>,
+    },
+    /// Build a new, unsaved document in memory.
+    Create {
+        id: DocId,
+        spec: CreateSpec,
     },
     Close {
         id: DocId,

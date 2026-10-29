@@ -12,6 +12,7 @@ repository.workspace = true
 pdf-core.workspace = true
 pdfium-render.workspace = true
 image.workspace = true
+epaint_default_fonts.workspace = true
 lopdf.workspace = true
 crossbeam-channel.workspace = true
 tracing.workspace = true

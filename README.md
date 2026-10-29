@@ -19,6 +19,15 @@ It ships as **one self-contained executable** (PDFium is embedded) and as a **on
 - Password-protected documents, document properties, automatic reload when the file changes on disk
 - Command palette (Ctrl+Shift+P) and full keyboard shortcuts (F1)
 
+**Creating** (the new document opens as an unsaved tab, ready for any other tool)
+- Blank documents in A3, A4, A5, Letter, Legal, Tabloid or a custom size, portrait or landscape,
+  on plain, lined, grid or dot paper
+- Images (PNG, JPEG, GIF, BMP, WebP, TIFF) as pages: fit to page, fill the page, or size the
+  page to the image; EXIF rotation is respected and JPEGs are embedded without re-encoding
+- Text files (.txt, .md, .log, .csv) typeset in a monospace font, wrapped and paginated
+- Paste from the clipboard (Ctrl+Alt+V): an image or text becomes a new PDF
+- Combine PDFs, images, text files and blank pages, in any order, into one document
+
 **Editing** (every edit can be undone, and Save/Save As write a standard PDF)
 - Annotations: highlight, underline, strike-out, squiggly, sticky notes, free text, freehand ink,
   rectangles, ellipses, lines and arrows; edit comments and colours or delete them
@@ -89,6 +98,7 @@ dropped, and searches run incrementally and can be cancelled.
 | Action | Shortcut |
 |--------|----------|
 | Open / Save / Save As | Ctrl+O / Ctrl+S / Ctrl+Shift+S |
+| New blank / create from files / from clipboard | Ctrl+N / Ctrl+Shift+N / Ctrl+Alt+V |
 | Find, next, previous | Ctrl+F, F3, Shift+F3 |
 | Go to page | Ctrl+G |
 | Zoom in / out / 100% | Ctrl+= / Ctrl+- / Ctrl+0 |
@@ -108,6 +118,9 @@ dropped, and searches run incrementally and can be cancelled.
 - Redaction removes every page object that touches the marked area, even partially.
 - Printing uses the operating system's default print handler for PDF files.
 - Signatures are visual only; there is no cryptographic (PKI) signing yet.
+- Text import uses a single monospace font (Hack), which covers Latin, Greek and Cyrillic;
+  other scripts such as CJK show as missing glyphs. Markdown is imported as plain text.
+- There is no conversion from Office documents or HTML.
 
 ## Contributing
 

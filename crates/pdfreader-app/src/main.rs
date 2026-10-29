@@ -5,6 +5,7 @@
 
 mod app;
 mod commands;
+mod create;
 mod document;
 mod platform;
 mod settings;

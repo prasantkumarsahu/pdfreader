@@ -91,7 +91,7 @@ fn welcome(app: &mut ReaderApp, ui: &mut Ui) {
         ui.add_space(ui.available_height() * 0.18);
         ui.label(RichText::new(icons::FILE_PDF).size(64.0));
         ui.heading(RichText::new("PDF Reader").size(28.0).strong());
-        ui.label("Open a PDF, or drop files anywhere in this window.");
+        ui.label("Open a PDF, create a new one, or drop files anywhere in this window.");
         ui.add_space(12.0);
         if ui
             .add(
@@ -105,12 +105,40 @@ fn welcome(app: &mut ReaderApp, ui: &mut Ui) {
             app.queue(Command::Open);
         }
         ui.add_space(4.0);
-        if ui
-            .button(format!("{}  Merge PDF files…", icons::FILES))
-            .clicked()
-        {
-            app.queue(Command::MergeFiles);
-        }
+        ui.horizontal(|ui| {
+            // Centre the row of secondary actions.
+            let buttons = [
+                (icons::FILE_PLUS, "New blank", Command::NewBlank),
+                (
+                    icons::FILE_IMAGE,
+                    "Create from files…",
+                    Command::CreateFromFiles,
+                ),
+                (icons::FILES, "Merge PDFs…", Command::MergeFiles),
+            ];
+            let width: f32 = buttons
+                .iter()
+                .map(|(i, t, _)| {
+                    let galley = ui.painter().layout_no_wrap(
+                        format!("{i}  {t}"),
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        Color32::WHITE,
+                    );
+                    galley.size().x + ui.spacing().button_padding.x * 2.0
+                })
+                .sum::<f32>()
+                + ui.spacing().item_spacing.x * (buttons.len() - 1) as f32;
+            ui.add_space(((ui.available_width() - width) * 0.5).max(0.0));
+            for (icon, text, cmd) in buttons {
+                if ui
+                    .button(format!("{icon}  {text}"))
+                    .on_hover_text(cmd.label())
+                    .clicked()
+                {
+                    app.queue(cmd);
+                }
+            }
+        });
         ui.add_space(20.0);
         if !app.settings.recent.is_empty() {
             ui.label(RichText::new("Recent files").strong());

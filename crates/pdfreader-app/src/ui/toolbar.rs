@@ -309,7 +309,7 @@ pub fn tab_bar(app: &mut ReaderApp, ui: &mut Ui) {
                     let selected = i == app.active;
                     let t = &app.tabs[i];
                     let title = t.display_title();
-                    let tip = t.path.display().to_string();
+                    let tip = t.location();
                     let r = ui
                         .add(Button::selectable(selected, title))
                         .on_hover_text(tip);

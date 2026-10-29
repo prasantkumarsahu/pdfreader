@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
-use pdf_core::{DocId, DocInfo, EditOp, History, PdfError, SearchOptions};
+use pdf_core::{CreateSpec, DocId, DocInfo, EditOp, History, PdfError, SearchOptions};
 use pdfium_render::prelude::*;
 
 use crate::convert::{bitmap_to_rgba, map_err};
@@ -30,7 +30,8 @@ struct SearchJob {
 
 struct OpenDoc {
     doc: Doc,
-    path: PathBuf,
+    /// `None` for documents created in memory and not yet saved.
+    path: Option<PathBuf>,
     password: Option<String>,
     file_size: u64,
     revision: u64,
@@ -169,6 +170,7 @@ impl Worker {
     fn handle(&mut self, req: Request) {
         match req {
             Request::Open { id, path, password } => self.open(id, path, password),
+            Request::Create { id, spec } => self.create(id, &spec),
             Request::Close { id } => {
                 self.docs.remove(&id);
             }
@@ -305,7 +307,7 @@ impl Worker {
                 let state = self.new_state();
                 let d = OpenDoc {
                     doc,
-                    path,
+                    path: Some(path),
                     password,
                     file_size,
                     revision: 1,
@@ -326,9 +328,42 @@ impl Worker {
         }
     }
 
+    fn create(&mut self, id: DocId, spec: &CreateSpec) {
+        let built = crate::create::build(self.pdfium, spec, |path, password| {
+            self.load(path, password).map(|(doc, _)| doc)
+        });
+        match built {
+            Ok(doc) => {
+                let state = self.new_state();
+                let d = OpenDoc {
+                    doc,
+                    path: None,
+                    password: None,
+                    file_size: 0,
+                    revision: 1,
+                    state,
+                    // Never saved, so the document starts dirty.
+                    saved_state: 0,
+                    history: History::new(50),
+                    search: None,
+                };
+                let info = d.info();
+                self.docs.insert(id, d);
+                self.emit(Event::Opened {
+                    id,
+                    info,
+                    revision: 1,
+                });
+                self.changed(id, false);
+            }
+            Err(error) => self.emit(Event::OpenFailed { id, error }),
+        }
+    }
+
     fn reload(&mut self, id: DocId) {
         let Some(d) = self.docs.get(&id) else { return };
-        match self.load(&d.path, d.password.as_deref()) {
+        let Some(path) = d.path.clone() else { return };
+        match self.load(&path, d.password.as_deref()) {
             Ok((doc, size)) => {
                 let state = self.new_state();
                 let Some(d) = self.docs.get_mut(&id) else {
@@ -526,7 +561,13 @@ impl Worker {
         let Some(d) = self.docs.get_mut(&id) else {
             return;
         };
-        let target = path.unwrap_or_else(|| d.path.clone());
+        let Some(target) = path.or_else(|| d.path.clone()) else {
+            self.fail(
+                Some(id),
+                PdfError::Other("choose where to save the new document".into()),
+            );
+            return;
+        };
         let tmp = target.with_extension("pdf.tmp-save");
         let result =
             d.doc.save_to_file(&tmp).map_err(map_err).and_then(|_| {
@@ -534,7 +575,7 @@ impl Worker {
             });
         match result {
             Ok(()) => {
-                d.path = target.clone();
+                d.path = Some(target.clone());
                 d.saved_state = d.state;
                 d.file_size = std::fs::metadata(&target)
                     .map(|m| m.len())
@@ -575,7 +616,8 @@ impl Worker {
             .ok_or_else(|| PdfError::Other("document is not open".into()))?;
         let stem = d
             .path
-            .file_stem()
+            .as_deref()
+            .and_then(Path::file_stem)
             .and_then(|s| s.to_str())
             .unwrap_or("document")
             .to_string();

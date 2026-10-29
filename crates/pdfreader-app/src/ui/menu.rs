@@ -34,6 +34,11 @@ pub fn menu_bar(app: &mut ReaderApp, ui: &mut Ui) {
 
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
+            ui.menu_button("New", |ui| {
+                item(app, ui, Command::NewBlank, true);
+                item(app, ui, Command::CreateFromFiles, true);
+                item(app, ui, Command::CreateFromClipboard, true);
+            });
             item(app, ui, Command::Open, true);
             ui.menu_button("Open recent", |ui| {
                 if app.settings.recent.is_empty() {

@@ -11,6 +11,13 @@ use pdfium_render::prelude::*;
 
 const ID: DocId = DocId(1);
 
+/// PDFium is not thread-safe; tests in this binary run one at a time.
+static PDFIUM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    PDFIUM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn fixture(dir: &Path) -> PathBuf {
     let pdfium = pdf_engine_pdfium::shared_pdfium()
         .expect("PDFium library (run `cargo xtask fetch-pdfium`)");
@@ -67,6 +74,7 @@ fn temp_dir() -> PathBuf {
 
 #[test]
 fn open_render_search_edit_save() {
+    let _guard = lock();
     let dir = temp_dir();
     let path = fixture(&dir);
     let engine = Engine::start(None, || {}).expect("engine");
@@ -323,4 +331,146 @@ fn open_render_search_edit_save() {
 
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(w, h, image::Rgba([200, 30, 30, 255]));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .expect("encode png");
+    out
+}
+
+fn create(engine: &Engine, id: DocId, sources: Vec<CreateSource>, fit: ImageFit) -> DocInfo {
+    engine.send(Request::Create {
+        id,
+        spec: CreateSpec {
+            title: "Untitled".into(),
+            setup: PageSetup::default(),
+            image_fit: fit,
+            text_size: 10.0,
+            sources,
+        },
+    });
+    wait(engine, |e| match e {
+        Event::Opened { id: got, info, .. } if got == id => Some(info),
+        Event::OpenFailed { error, .. } => panic!("create failed: {error}"),
+        _ => None,
+    })
+}
+
+#[test]
+fn create_documents() {
+    let _guard = lock();
+    let dir = temp_dir().join("create");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let fixture = fixture(&dir);
+    let engine = Engine::start(None, || {}).expect("engine");
+
+    // Blank ruled pages use the page setup (A4 portrait).
+    let info = create(
+        &engine,
+        DocId(10),
+        vec![CreateSource::Blank {
+            count: 3,
+            style: PaperStyle::Lined { spacing: 20.0 },
+        }],
+        ImageFit::FitToPage,
+    );
+    assert_eq!(info.page_count(), 3);
+    assert!((info.page_sizes[0].w - 595.0).abs() < 1.0);
+    assert!((info.page_sizes[0].h - 842.0).abs() < 1.0);
+    let (_, state) = changed(&engine);
+    assert!(state.dirty, "a created document starts unsaved");
+
+    // A page sized to the image: 400 x 200 px -> 300 x 150 pt.
+    let info = create(
+        &engine,
+        DocId(11),
+        vec![CreateSource::Image {
+            name: "red.png".into(),
+            bytes: std::sync::Arc::new(png(400, 200)),
+        }],
+        ImageFit::PageMatchesImage,
+    );
+    assert_eq!(info.page_count(), 1);
+    assert!((info.page_sizes[0].w - 300.0).abs() < 1.0);
+    assert!((info.page_sizes[0].h - 150.0).abs() < 1.0);
+
+    // Long text paginates and stays searchable.
+    let text = (0..500)
+        .map(|i| {
+            if i == 321 {
+                "the zebra line".to_string()
+            } else {
+                format!("line number {i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let info = create(
+        &engine,
+        DocId(12),
+        vec![CreateSource::Text {
+            name: "notes.txt".into(),
+            text: std::sync::Arc::new(text),
+        }],
+        ImageFit::FitToPage,
+    );
+    assert!(info.page_count() > 1, "500 lines need several pages");
+    engine.send(Request::Search {
+        id: DocId(12),
+        query: "zebra".into(),
+        options: SearchOptions::default(),
+        generation: 1,
+    });
+    let mut hits = Vec::new();
+    wait(&engine, |e| match e {
+        Event::SearchProgress {
+            generation: 1,
+            hits: h,
+            done,
+            ..
+        } => {
+            hits.extend(h);
+            done.then_some(())
+        }
+        _ => None,
+    });
+    assert_eq!(hits.len(), 1);
+
+    // Mixed sources keep their order: PDF (3) + image (1) + blank (2).
+    let info = create(
+        &engine,
+        DocId(13),
+        vec![
+            CreateSource::Pdf {
+                path: fixture,
+                password: None,
+            },
+            CreateSource::Image {
+                name: "red.png".into(),
+                bytes: std::sync::Arc::new(png(50, 80)),
+            },
+            CreateSource::Blank {
+                count: 2,
+                style: PaperStyle::Grid { spacing: 14.0 },
+            },
+        ],
+        ImageFit::FitToPage,
+    );
+    assert_eq!(info.page_count(), 6);
+
+    // Saving an untitled document needs a path; with one it round-trips.
+    let out = dir.join("created.pdf");
+    engine.send(Request::Save {
+        id: DocId(13),
+        path: Some(out.clone()),
+    });
+    wait(&engine, |e| matches!(e, Event::Saved { .. }).then_some(()));
+    let reopened = pdf_engine_pdfium::open_blocking(&out, None).expect("reopen");
+    assert_eq!(reopened.page_count(), 6);
+
+    engine.send(Request::Shutdown);
 }

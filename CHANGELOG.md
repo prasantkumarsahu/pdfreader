@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Create PDF: new blank documents (lined, grid and dot paper templates), from images, text files
+  or the clipboard, or by combining PDFs, images, text and blank pages in any order.
+  Created documents open as unsaved "Untitled" tabs; Save asks where to write them.
+- File → New menu, welcome-screen buttons and the shortcuts Ctrl+N, Ctrl+Shift+N and Ctrl+Alt+V.
+- Dropping images or text files on the window opens the Create PDF dialog with them.
+
 ## [0.1.0]
 
 ### Added

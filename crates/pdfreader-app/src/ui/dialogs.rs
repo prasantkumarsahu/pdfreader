@@ -4,17 +4,28 @@ use std::path::PathBuf;
 
 use egui::{Color32, DragValue, Grid, Id, Modal, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use pdf_core::edit::StampPosition;
-use pdf_core::{Color, DocId, EditOp, Point, Rect, StdFont, TextStyle};
+use pdf_core::{
+    Color, CreateSource, CreateSpec, DocId, EditOp, ImageFit, PaperSize, PaperStyle, Point, Rect,
+    StdFont, TextStyle,
+};
 use pdf_engine_pdfium::Request;
 
 use crate::app::ReaderApp;
 use crate::commands::{Command, shortcut_text};
+use crate::create::SourceItem;
+use crate::settings::CreateDefaults;
+use crate::ui::icons;
 use crate::util::{from_egui, human_size, parse_page_ranges, to_egui};
 
 /// Width/height ratio of the signature pad (and placed signatures).
 pub const SIGNATURE_ASPECT: f32 = 3.0;
 
 pub enum Dialog {
+    CreatePdf {
+        items: Vec<SourceItem>,
+        options: CreateDefaults,
+        error: Option<String>,
+    },
     Error {
         title: String,
         message: String,
@@ -95,6 +106,15 @@ pub enum Dialog {
 }
 
 impl Dialog {
+    /// The Create PDF dialog, prefilled with `items` and the remembered options.
+    pub fn create_pdf(app: &ReaderApp, items: Vec<SourceItem>) -> Self {
+        Dialog::CreatePdf {
+            items,
+            options: app.settings.create,
+            error: None,
+        }
+    }
+
     pub fn error(title: impl Into<String>, message: impl Into<String>) -> Self {
         Dialog::Error {
             title: title.into(),
@@ -194,6 +214,11 @@ pub fn show(app: &mut ReaderApp, ctx: &egui::Context) {
 
 fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
     match dialog {
+        Dialog::CreatePdf {
+            items,
+            options,
+            error,
+        } => return create_pdf(app, ui, items, options, error),
         Dialog::Error { title, message } => {
             ui.heading(title.as_str());
             ui.label(message.as_str());
@@ -269,7 +294,7 @@ fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
                     .striped(true)
                     .show(ui, |ui| {
                         ui.label("File");
-                        ui.label(t.path.display().to_string());
+                        ui.label(t.location());
                         ui.end_row();
                         if let Some(info) = &t.info {
                             ui.label("Pages");
@@ -573,11 +598,7 @@ fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
                 match parse_page_ranges(input, n) {
                     Ok(pages) => {
                         if let Some(t) = app.tab() {
-                            let stem = t
-                                .path
-                                .file_stem()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+                            let stem = t.stem();
                             if let Some(dest) = rfd::FileDialog::new()
                                 .add_filter("PDF documents", &["pdf"])
                                 .set_file_name(format!("{stem}-extract.pdf"))
@@ -718,11 +739,7 @@ fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
             ui.add_space(8.0);
             let mut out = Outcome::Keep;
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("Save").strong()).clicked() {
-                    if let Some(t) = app.tabs.get(*tab) {
-                        let id = t.id;
-                        app.send(Request::Save { id, path: None });
-                    }
+                if ui.button(RichText::new("Save").strong()).clicked() && app.save_tab(*tab) {
                     app.close_tab(*tab, true);
                     out = Outcome::Close;
                 }
@@ -755,15 +772,15 @@ fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
                     .button(RichText::new("Save all and quit").strong())
                     .clicked()
                 {
-                    for t in app.tabs.iter().filter(|t| t.edit.dirty) {
-                        app.send(Request::Save {
-                            id: t.id,
-                            path: None,
-                        });
+                    let dirty: Vec<usize> = (0..app.tabs.len())
+                        .filter(|&i| app.tabs[i].edit.dirty)
+                        .collect();
+                    // Stop if the user cancels choosing a location for a new document.
+                    if dirty.into_iter().all(|i| app.save_tab(i)) {
+                        // Give the engine a moment to flush the saves before exit.
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        app.quit_now(ui.ctx());
                     }
-                    // Give the engine a moment to flush the saves before exit.
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                    app.quit_now(ui.ctx());
                     out = Outcome::Close;
                 }
                 if ui.button("Quit without saving").clicked() {
@@ -885,4 +902,266 @@ fn ok_cancel_ctrl_enter(ui: &mut Ui, ok: &str, enabled: bool) -> (bool, bool) {
         cancel = ui.button("Cancel").clicked();
     });
     (ok_clicked, cancel)
+}
+
+fn create_pdf(
+    app: &mut ReaderApp,
+    ui: &mut Ui,
+    items: &mut Vec<SourceItem>,
+    options: &mut CreateDefaults,
+    error: &mut Option<String>,
+) -> Outcome {
+    ui.set_min_width(480.0);
+    ui.heading("Create PDF");
+    ui.label(
+        "Pages are added in this order. PDFs, images, text files and blank pages can be mixed.",
+    );
+    ui.add_space(6.0);
+
+    // ---- sources ----
+    let mut action: Option<(usize, i32)> = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        egui::ScrollArea::vertical()
+            .max_height(220.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if items.is_empty() {
+                    ui.weak("No pages yet: add files, blank pages or paste from the clipboard.");
+                }
+                let n = items.len();
+                for (i, item) in items.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(item.icon);
+                        if let CreateSource::Blank { count, style } = &mut item.source {
+                            let suffix = if *count == 1 {
+                                " blank page"
+                            } else {
+                                " blank pages"
+                            };
+                            let mut changed = ui
+                                .add(DragValue::new(count).range(1..=1000).suffix(suffix))
+                                .changed();
+                            egui::ComboBox::from_id_salt(("blank-style", i))
+                                .selected_text(style.label())
+                                .show_ui(ui, |ui| {
+                                    for s in
+                                        paper_styles(style.spacing().unwrap_or(DEFAULT_SPACING))
+                                    {
+                                        changed |=
+                                            ui.selectable_value(style, s, s.label()).changed();
+                                    }
+                                });
+                            if changed {
+                                item.relabel();
+                            }
+                        } else {
+                            ui.label(&item.label);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(icons::X).on_hover_text("Remove").clicked() {
+                                action = Some((i, 0));
+                            }
+                            if ui
+                                .add_enabled(
+                                    i + 1 < n,
+                                    egui::Button::new(icons::CARET_DOWN).small(),
+                                )
+                                .on_hover_text("Move down")
+                                .clicked()
+                            {
+                                action = Some((i, 1));
+                            }
+                            if ui
+                                .add_enabled(i > 0, egui::Button::new(icons::CARET_UP).small())
+                                .on_hover_text("Move up")
+                                .clicked()
+                            {
+                                action = Some((i, -1));
+                            }
+                        });
+                    });
+                }
+            });
+    });
+    match action {
+        Some((i, 0)) => {
+            items.remove(i);
+        }
+        Some((i, -1)) => items.swap(i, i - 1),
+        Some((i, _)) => items.swap(i, i + 1),
+        None => {}
+    }
+
+    ui.horizontal(|ui| {
+        if ui
+            .button(format!("{}  Add files…", icons::FOLDER_OPEN))
+            .clicked()
+            && let Some(paths) = rfd::FileDialog::new()
+                .add_filter("PDFs, images and text", &crate::create::all_extensions())
+                .add_filter("All files", &["*"])
+                .pick_files()
+        {
+            for p in paths {
+                match crate::create::source_from_file(&p) {
+                    Ok(item) => items.push(item),
+                    Err(e) => *error = Some(e),
+                }
+            }
+        }
+        if ui
+            .button(format!("{}  Add blank pages", icons::FILE_PLUS))
+            .clicked()
+        {
+            items.push(SourceItem::blank(1, options.style));
+        }
+        if ui
+            .button(format!("{}  Paste", icons::CLIPBOARD))
+            .on_hover_text("Add the image or text on the clipboard")
+            .clicked()
+        {
+            match crate::create::source_from_clipboard() {
+                Ok(item) => items.push(item),
+                Err(e) => *error = Some(e),
+            }
+        }
+    });
+
+    // ---- page options ----
+    ui.add_space(6.0);
+    Grid::new("create-options")
+        .num_columns(2)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label("Page size");
+            ui.horizontal(|ui| {
+                let setup = &mut options.setup;
+                let current = setup.paper;
+                egui::ComboBox::from_id_salt("paper")
+                    .selected_text(current.label())
+                    .show_ui(ui, |ui| {
+                        for p in PaperSize::PRESETS {
+                            let s = p.size_pt();
+                            let text =
+                                format!("{}  ({:.0} × {:.0} mm)", p.label(), s.w / MM, s.h / MM);
+                            ui.selectable_value(&mut setup.paper, p, text);
+                        }
+                        if ui
+                            .selectable_label(matches!(current, PaperSize::Custom(_)), "Custom")
+                            .clicked()
+                        {
+                            setup.paper = PaperSize::Custom(current.size_pt());
+                        }
+                    });
+                if let PaperSize::Custom(size) = &mut setup.paper {
+                    let mut w = size.w / MM;
+                    let mut h = size.h / MM;
+                    ui.add(DragValue::new(&mut w).range(25.0..=5000.0).suffix(" mm"));
+                    ui.label("×");
+                    ui.add(DragValue::new(&mut h).range(25.0..=5000.0).suffix(" mm"));
+                    *size = pdf_core::Size::new(w * MM, h * MM);
+                }
+                ui.selectable_value(&mut setup.landscape, false, "Portrait");
+                ui.selectable_value(&mut setup.landscape, true, "Landscape");
+            });
+            ui.end_row();
+
+            ui.label("Margins");
+            let mut mm = options.setup.margin / MM;
+            if ui
+                .add(
+                    DragValue::new(&mut mm)
+                        .range(0.0..=100.0)
+                        .speed(0.5)
+                        .suffix(" mm"),
+                )
+                .changed()
+            {
+                options.setup.margin = mm * MM;
+            }
+            ui.end_row();
+
+            ui.label("Images");
+            egui::ComboBox::from_id_salt("image-fit")
+                .selected_text(options.image_fit.label())
+                .show_ui(ui, |ui| {
+                    for f in ImageFit::ALL {
+                        ui.selectable_value(&mut options.image_fit, f, f.label());
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Text size");
+            ui.add(
+                DragValue::new(&mut options.text_size)
+                    .range(6.0..=36.0)
+                    .speed(0.2)
+                    .suffix(" pt"),
+            );
+            ui.end_row();
+
+            ui.label("New blank pages");
+            ui.horizontal(|ui| {
+                let spacing = options.style.spacing().unwrap_or(DEFAULT_SPACING);
+                egui::ComboBox::from_id_salt("paper-style")
+                    .selected_text(options.style.label())
+                    .show_ui(ui, |ui| {
+                        for s in paper_styles(spacing) {
+                            ui.selectable_value(&mut options.style, s, s.label());
+                        }
+                    });
+                if let Some(sp) = options.style.spacing() {
+                    let mut mm = sp / MM;
+                    if ui
+                        .add(
+                            DragValue::new(&mut mm)
+                                .range(3.0..=30.0)
+                                .speed(0.1)
+                                .suffix(" mm"),
+                        )
+                        .on_hover_text("Line spacing")
+                        .changed()
+                    {
+                        options.style = options.style.with_spacing(mm * MM);
+                    }
+                }
+            });
+            ui.end_row();
+        });
+
+    if let Some(e) = error.as_deref() {
+        ui.colored_label(Color32::from_rgb(220, 60, 60), e);
+    }
+
+    let (ok, cancel) = buttons(ui, "Create", !items.is_empty());
+    if ok {
+        app.settings.create = *options;
+        let spec = CreateSpec {
+            title: app.next_untitled_title(),
+            setup: options.setup,
+            image_fit: options.image_fit,
+            text_size: options.text_size,
+            sources: items.iter().map(|i| i.source.clone()).collect(),
+        };
+        app.create(spec);
+        return Outcome::Close;
+    }
+    if cancel {
+        return Outcome::Close;
+    }
+    Outcome::Keep
+}
+
+/// Points per millimetre.
+const MM: f32 = 72.0 / 25.4;
+/// Default ruling spacing (about 7 mm, like college-ruled paper).
+const DEFAULT_SPACING: f32 = 20.0;
+
+fn paper_styles(spacing: f32) -> [PaperStyle; 4] {
+    [
+        PaperStyle::Plain,
+        PaperStyle::Lined { spacing },
+        PaperStyle::Grid { spacing },
+        PaperStyle::Dots { spacing },
+    ]
 }

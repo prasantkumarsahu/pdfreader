@@ -8,6 +8,9 @@ use crate::tools::Tool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum Command {
+    NewBlank,
+    CreateFromFiles,
+    CreateFromClipboard,
     Open,
     OpenRecent(usize),
     Save,
@@ -135,6 +138,9 @@ impl Command {
             ExtractPages => "Extract pages…".into(),
             SplitDocument => "Split document…".into(),
             MergeFiles => "Merge PDF files…".into(),
+            NewBlank => "New blank document…".into(),
+            CreateFromFiles => "Create PDF from files…".into(),
+            CreateFromClipboard => "Create PDF from clipboard".into(),
             ExportPng => "Export page as PNG…".into(),
             Watermark => "Add watermark…".into(),
             PageNumbers => "Add page numbers…".into(),
@@ -155,6 +161,9 @@ impl Command {
         let k = |m, key| Some(KeyboardShortcut::new(m, key));
         match self {
             Open => k(cmd, Key::O),
+            NewBlank => k(cmd, Key::N),
+            CreateFromFiles => k(cmd_shift, Key::N),
+            CreateFromClipboard => k(cmd | Modifiers::ALT, Key::V),
             Save => k(cmd, Key::S),
             SaveAs => k(cmd_shift, Key::S),
             CloseTab => k(cmd, Key::W),
@@ -204,6 +213,9 @@ impl Command {
     pub fn all() -> Vec<Command> {
         use Command::*;
         let mut v = vec![
+            NewBlank,
+            CreateFromFiles,
+            CreateFromClipboard,
             Open,
             Save,
             SaveAs,
@@ -273,6 +285,9 @@ impl Command {
         !matches!(
             self,
             Open | OpenRecent(_)
+                | NewBlank
+                | CreateFromFiles
+                | CreateFromClipboard
                 | Quit
                 | NextTab
                 | PrevTab

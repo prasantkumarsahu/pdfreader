@@ -70,7 +70,8 @@ pub enum Gesture {
 
 pub struct DocTab {
     pub id: DocId,
-    pub path: PathBuf,
+    /// `None` until a newly created document is saved.
+    pub path: Option<PathBuf>,
     pub title: String,
     pub info: Option<DocInfo>,
     pub load_error: Option<String>,
@@ -116,16 +117,23 @@ impl DocTab {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Untitled".into());
-        let modified_on_disk = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut tab = Self::new_untitled(id, title, zoom, view);
+        tab.modified_on_disk = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        tab.path = Some(path);
+        tab
+    }
+
+    /// A document created in memory that has not been saved yet.
+    pub fn new_untitled(id: DocId, title: String, zoom: ZoomMode, view: ViewMode) -> Self {
         Self {
             id,
-            path,
+            path: None,
             title,
             info: None,
             load_error: None,
             revision: 0,
             edit: EditState::default(),
-            modified_on_disk,
+            modified_on_disk: None,
             zoom,
             view,
             current_page: 0,
@@ -218,6 +226,25 @@ impl DocTab {
             self.details.clear();
             self.selection = None;
             self.selected = None;
+        }
+    }
+
+    /// Full path for tooltips and properties, or a note for unsaved documents.
+    pub fn location(&self) -> String {
+        match &self.path {
+            Some(p) => p.display().to_string(),
+            None => "Not saved yet".into(),
+        }
+    }
+
+    /// File name without extension, used to name exported files.
+    pub fn stem(&self) -> String {
+        match &self.path {
+            Some(p) => p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            None => self.title.trim_end_matches(".pdf").to_string(),
         }
     }
 

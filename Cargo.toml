@@ -30,7 +30,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 crossbeam-channel = "0.5"
 directories = "6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+epaint_default_fonts = "0.37"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 lopdf = "0.46"
 
 [workspace.lints.rust]

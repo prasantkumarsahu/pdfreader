@@ -1,12 +1,14 @@
 //! Engine-agnostic core of pdfreader: geometry, layout math, document model,
 //! text selection and edit operations. Contains no PDF engine or GUI code.
 
+pub mod create;
 pub mod edit;
 pub mod geom;
 pub mod layout;
 pub mod model;
 pub mod text;
 
+pub use create::{CreateSource, CreateSpec, ImageFit, PageSetup, PaperSize, PaperStyle};
 pub use edit::{EditOp, History, MarkupKind, ShapeKind, StampPosition, StdFont, TextStyle};
 pub use geom::{Color, Point, Rect, Rotation, Size};
 pub use model::*;
