@@ -1,0 +1,1129 @@
+//! Application state, engine event handling and command dispatch.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::{ColorImage, TextureOptions, ViewportCommand};
+use pdf_core::layout::{self, ViewMode, ZoomMode};
+use pdf_core::{DocId, EditOp, PdfError, Point, Rotation};
+use pdf_engine_pdfium::{Engine, Event, Request};
+
+use crate::commands::Command;
+use crate::document::{DocTab, PageTexture, Selected};
+use crate::settings::{DocMemory, ReadingMode, STORAGE_KEY, Settings, Theme};
+use crate::tools::Tool;
+use crate::ui::dialogs::Dialog;
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub since: Instant,
+}
+
+pub struct ReaderApp {
+    pub engine: Option<Engine>,
+    pub engine_error: Option<String>,
+    pub tabs: Vec<DocTab>,
+    pub active: usize,
+    next_id: u64,
+    pub settings: Settings,
+    pub tool: Tool,
+    pub dialog: Option<Dialog>,
+    pub palette: Option<crate::ui::palette::Palette>,
+    pub toasts: Vec<Toast>,
+    pub fullscreen: bool,
+    pub presentation: Option<(ViewMode, ZoomMode, bool)>,
+    /// Current signature, strokes normalized to the unit square.
+    pub signature: Option<Vec<Vec<Point>>>,
+    /// Typed signature, placed as italic text.
+    pub typed_signature: Option<String>,
+    pub annotations: Option<(DocId, u64, Vec<pdf_core::AnnotationInfo>)>,
+    queued: Vec<Command>,
+    last_disk_check: Instant,
+    last_title: String,
+    allow_close: bool,
+    applied_theme: Option<Theme>,
+}
+
+impl ReaderApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        files: Vec<PathBuf>,
+        pdfium: Option<PathBuf>,
+    ) -> Self {
+        let settings: Settings = cc
+            .storage
+            .and_then(|s| eframe::get_value(s, STORAGE_KEY))
+            .unwrap_or_default();
+        crate::ui::style::install(&cc.egui_ctx);
+
+        let ctx = cc.egui_ctx.clone();
+        let (engine, engine_error) =
+            match Engine::start(pdfium.as_deref(), move || ctx.request_repaint()) {
+                Ok(e) => (Some(e), None),
+                Err(e) => {
+                    tracing::error!(%e, "engine unavailable");
+                    (None, Some(e.to_string()))
+                }
+            };
+
+        let mut app = Self {
+            engine,
+            engine_error,
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            settings,
+            tool: Tool::Select,
+            dialog: None,
+            palette: None,
+            toasts: Vec::new(),
+            fullscreen: false,
+            presentation: None,
+            signature: None,
+            typed_signature: None,
+            annotations: None,
+            queued: Vec::new(),
+            last_disk_check: Instant::now(),
+            last_title: String::new(),
+            allow_close: false,
+            applied_theme: None,
+        };
+
+        let restore: Vec<PathBuf> = if files.is_empty() && app.settings.restore_session {
+            app.settings
+                .session
+                .iter()
+                .filter(|p| p.exists())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let active = app.settings.session_active;
+        for f in files.iter().chain(restore.iter()) {
+            app.open_path(f.clone());
+        }
+        if files.is_empty() && !restore.is_empty() {
+            app.active = active.min(app.tabs.len().saturating_sub(1));
+        }
+        app
+    }
+
+    // ---------- helpers ----------
+
+    pub fn send(&self, req: Request) {
+        if let Some(e) = &self.engine {
+            e.send(req);
+        }
+    }
+
+    pub fn tab(&self) -> Option<&DocTab> {
+        self.tabs.get(self.active)
+    }
+
+    pub fn tab_mut(&mut self) -> Option<&mut DocTab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    pub fn queue(&mut self, cmd: Command) {
+        self.queued.push(cmd);
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            error: false,
+            since: Instant::now(),
+        });
+    }
+
+    pub fn toast_error(&mut self, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            error: true,
+            since: Instant::now(),
+        });
+    }
+
+    /// Sends an edit for the active document.
+    pub fn edit(&mut self, op: EditOp) {
+        if let Some(tab) = self.tab() {
+            let id = tab.id;
+            self.send(Request::Edit { id, op });
+        }
+    }
+
+    pub fn open_path(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(i) = self.tabs.iter().position(|t| t.path == path) {
+            self.active = i;
+            return;
+        }
+        if self.engine.is_none() {
+            let msg = self.engine_error.clone().unwrap_or_default();
+            self.dialog = Some(Dialog::error("PDF engine unavailable", msg));
+            return;
+        }
+        let id = DocId(self.next_id);
+        self.next_id += 1;
+        let (zoom, view) = self
+            .settings
+            .memory_for(&path)
+            .map(|m| (m.zoom, m.view))
+            .unwrap_or((self.settings.default_zoom, self.settings.default_view));
+        self.tabs.push(DocTab::new(id, path.clone(), zoom, view));
+        self.active = self.tabs.len() - 1;
+        self.send(Request::Open {
+            id,
+            path,
+            password: None,
+        });
+    }
+
+    pub fn open_dialog(&mut self) {
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("PDF documents", &["pdf"])
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = self
+            .tab()
+            .and_then(|t| t.path.parent().map(Path::to_path_buf))
+        {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(files) = dlg.pick_files() {
+            for f in files {
+                self.open_path(f);
+            }
+        }
+    }
+
+    fn remember_tab(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get(i).filter(|t| t.is_loaded()) {
+            let mem = DocMemory {
+                path: t.path.clone(),
+                page: t.current_page,
+                zoom: t.zoom,
+                view: t.view,
+            };
+            self.settings.remember(mem);
+        }
+    }
+
+    pub fn close_tab(&mut self, i: usize, force: bool) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        if tab.edit.dirty && !force {
+            self.dialog = Some(Dialog::ConfirmClose { tab: i });
+            return;
+        }
+        let id = tab.id;
+        self.remember_tab(i);
+        self.send(Request::Close { id });
+        self.tabs.remove(i);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len().saturating_sub(1);
+        }
+    }
+
+    pub fn save_as_dialog(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let mut dlg = rfd::FileDialog::new()
+            .add_filter("PDF documents", &["pdf"])
+            .set_file_name(&tab.title);
+        if let Some(dir) = tab.path.parent() {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(mut path) = dlg.save_file() {
+            if path.extension().is_none() {
+                path.set_extension("pdf");
+            }
+            let id = tab.id;
+            self.send(Request::Save {
+                id,
+                path: Some(path),
+            });
+        }
+    }
+
+    pub fn reading_mode(&self) -> pdf_engine_pdfium::RenderMode {
+        self.settings.reading_mode.engine()
+    }
+
+    // ---------- engine events ----------
+
+    fn pump_events(&mut self, ctx: &egui::Context) {
+        let Some(engine) = &self.engine else { return };
+        let mut events = Vec::new();
+        while let Some(e) = engine.try_recv() {
+            events.push(e);
+            if events.len() > 256 {
+                ctx.request_repaint();
+                break;
+            }
+        }
+        for e in events {
+            self.on_event(ctx, e);
+        }
+    }
+
+    fn tab_by_id(&mut self, id: DocId) -> Option<&mut DocTab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    fn on_event(&mut self, ctx: &egui::Context, e: Event) {
+        let mode = self.reading_mode();
+        match e {
+            Event::Opened { id, info, revision } => {
+                let mem = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| self.settings.memory_for(&t.path).cloned());
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.revision = revision;
+                let pages = info.page_count();
+                tab.info = Some(info);
+                if let Some(m) = mem {
+                    tab.scroll_to_page(m.page.min(pages.saturating_sub(1)));
+                }
+                let path = tab.path.clone();
+                self.settings.add_recent(&path);
+            }
+            Event::OpenFailed { id, error } => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                let path = self.tabs[i].path.clone();
+                match error {
+                    PdfError::PasswordRequired | PdfError::WrongPassword => {
+                        self.dialog = Some(Dialog::Password {
+                            id,
+                            path,
+                            password: String::new(),
+                            wrong: matches!(error, PdfError::WrongPassword),
+                        });
+                    }
+                    other => {
+                        self.tabs.remove(i);
+                        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+                        self.toast_error(format!("Could not open {}: {other}", path.display()));
+                    }
+                }
+            }
+            Event::Rendered {
+                id,
+                page,
+                scale,
+                mode: m,
+                revision,
+                image,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.pending_render.remove(&page);
+                if revision != tab.revision || m != mode {
+                    return;
+                }
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.pixels,
+                );
+                let options = TextureOptions {
+                    mipmap_mode: None,
+                    ..TextureOptions::LINEAR
+                };
+                match tab.textures.get_mut(&page) {
+                    Some(t) => {
+                        t.texture.set(img, options);
+                        t.scale = scale;
+                        t.revision = revision;
+                        t.mode = m;
+                    }
+                    None => {
+                        let texture =
+                            ctx.load_texture(format!("page-{}-{page}", id.0), img, options);
+                        tab.textures.insert(
+                            page,
+                            PageTexture {
+                                texture,
+                                scale,
+                                revision,
+                                mode: m,
+                            },
+                        );
+                    }
+                }
+            }
+            Event::Thumbnail {
+                id,
+                page,
+                revision,
+                image,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.pending_thumb.remove(&page);
+                if revision != tab.revision {
+                    return;
+                }
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.pixels,
+                );
+                let tex = ctx.load_texture(
+                    format!("thumb-{}-{page}", id.0),
+                    img,
+                    TextureOptions::LINEAR,
+                );
+                tab.thumbnails.insert(page, (tex, revision));
+            }
+            Event::Detail {
+                id,
+                page,
+                revision,
+                detail,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.pending_detail.remove(&page);
+                if revision == tab.revision {
+                    tab.details.insert(page, (revision, detail));
+                }
+            }
+            Event::Annotations { id, revision, list } => {
+                self.annotations = Some((id, revision, list));
+            }
+            Event::SearchProgress {
+                id,
+                generation,
+                hits,
+                searched,
+                total,
+                done,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                let s = &mut tab.search;
+                if generation != s.generation {
+                    return;
+                }
+                let first = s.hits.is_empty() && !hits.is_empty();
+                s.hits.extend(hits);
+                s.searched = searched;
+                s.total = total;
+                s.done = done;
+                if first {
+                    // Jump to the first hit at or after the current page.
+                    let cur = tab.current_page;
+                    let idx = tab
+                        .search
+                        .hits
+                        .iter()
+                        .position(|h| h.page >= cur)
+                        .unwrap_or(0);
+                    tab.search.current = Some(idx);
+                    let hit = &tab.search.hits[idx];
+                    let (page, at) = (hit.page, hit.rects.first().map(|r| r.min));
+                    tab.go_to(page, at);
+                }
+            }
+            Event::Changed {
+                id,
+                info,
+                revision,
+                state,
+                structure_changed,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.revision = revision;
+                tab.edit = state;
+                let pages = info.page_count();
+                tab.info = Some(info);
+                tab.invalidate(structure_changed);
+                if tab.current_page >= pages {
+                    tab.scroll_to_page(pages.saturating_sub(1));
+                }
+                if let Some(Selected::Annotation { .. } | Selected::Object { .. }) = tab.selected {
+                    tab.selected = None;
+                }
+                if !tab.search.query.is_empty() && structure_changed {
+                    self.restart_search();
+                }
+            }
+            Event::Saved { id, path } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                tab.title = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                tab.path = path.clone();
+                tab.modified_on_disk = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                self.settings.add_recent(&path);
+                self.toast(format!("Saved {}", path.display()));
+            }
+            Event::TaskDone { message } => self.toast(message),
+            Event::Failed { error, .. } => self.toast_error(error.to_string()),
+        }
+    }
+
+    pub fn restart_search(&mut self) {
+        let Some(tab) = self.tab_mut() else { return };
+        let s = &mut tab.search;
+        s.generation += 1;
+        s.hits.clear();
+        s.current = None;
+        s.searched = 0;
+        s.done = s.query.is_empty();
+        let req = Request::Search {
+            id: tab.id,
+            query: s.query.clone(),
+            options: s.options,
+            generation: s.generation,
+        };
+        self.send(req);
+    }
+
+    pub fn step_search(&mut self, forward: bool) {
+        let Some(tab) = self.tab_mut() else { return };
+        let n = tab.search.hits.len();
+        if n == 0 {
+            return;
+        }
+        let next = match tab.search.current {
+            Some(c) if forward => (c + 1) % n,
+            Some(c) => (c + n - 1) % n,
+            None => 0,
+        };
+        tab.search.current = Some(next);
+        let hit = &tab.search.hits[next];
+        let (page, at) = (hit.page, hit.rects.first().map(|r| r.min));
+        tab.go_to(page, at);
+    }
+
+    // ---------- commands ----------
+
+    fn run_queued(&mut self, ctx: &egui::Context) {
+        let cmds = std::mem::take(&mut self.queued);
+        for c in cmds {
+            if c.needs_document() && self.tab().is_none_or(|t| !t.is_loaded()) {
+                continue;
+            }
+            self.run(ctx, c);
+        }
+    }
+
+    fn set_zoom(&mut self, z: ZoomMode) {
+        if let Some(t) = self.tab_mut() {
+            t.zoom = z;
+        }
+    }
+
+    fn current_zoom(&self) -> f32 {
+        self.tab().map_or(1.0, |t| {
+            if t.layout.zoom > 0.0 {
+                t.layout.zoom
+            } else {
+                1.0
+            }
+        })
+    }
+
+    pub fn run(&mut self, ctx: &egui::Context, cmd: Command) {
+        use Command::*;
+        let id = self.tab().map(|t| t.id);
+        let page = self.tab().map_or(0, |t| t.current_page);
+        match cmd {
+            Open => self.open_dialog(),
+            OpenRecent(i) => {
+                if let Some(p) = self.settings.recent.get(i).cloned() {
+                    self.open_path(p);
+                }
+            }
+            Save => {
+                if let Some(id) = id {
+                    self.send(Request::Save { id, path: None });
+                }
+            }
+            SaveAs => self.save_as_dialog(),
+            CloseTab => self.close_tab(self.active, false),
+            NextTab if !self.tabs.is_empty() => self.active = (self.active + 1) % self.tabs.len(),
+            PrevTab if !self.tabs.is_empty() => {
+                self.active = (self.active + self.tabs.len() - 1) % self.tabs.len()
+            }
+            NextTab | PrevTab => {}
+            Reload => {
+                if let Some(t) = self.tab() {
+                    if t.edit.dirty {
+                        self.dialog = Some(Dialog::ConfirmReload);
+                    } else {
+                        let id = t.id;
+                        self.send(Request::Reload { id });
+                    }
+                }
+            }
+            Print => self.print(),
+            Properties => self.dialog = Some(Dialog::Properties),
+            Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+
+            Undo => {
+                if let Some(id) = id {
+                    self.send(Request::Undo { id });
+                }
+            }
+            Redo => {
+                if let Some(id) = id {
+                    self.send(Request::Redo { id });
+                }
+            }
+            Copy => {
+                if let Some(text) = self.tab().and_then(DocTab::selected_text) {
+                    ctx.copy_text(text);
+                    self.toast("Copied to clipboard");
+                }
+            }
+            SelectAll => {
+                if let Some(t) = self.tab_mut() {
+                    let p = t.current_page;
+                    if let Some(n) = t.detail(p).map(|d| d.text.glyphs.len()).filter(|n| *n > 0) {
+                        t.selection = Some(crate::document::TextSelection {
+                            page: p,
+                            range: (0, n - 1),
+                        });
+                    }
+                }
+            }
+            Find => {
+                if let Some(t) = self.tab_mut() {
+                    t.search.visible = true;
+                    t.search.focus_request = true;
+                }
+            }
+            FindNext => self.step_search(true),
+            FindPrev => self.step_search(false),
+            Escape => {
+                if self.presentation.is_some() {
+                    self.toggle_presentation(ctx);
+                } else if let Some(t) = self.tab_mut() {
+                    if t.gesture.is_some() || t.selection.is_some() || t.selected.is_some() {
+                        t.gesture = None;
+                        t.selection = None;
+                        t.selected = None;
+                        t.editing_field = None;
+                    } else if t.search.visible {
+                        t.search.visible = false;
+                    } else {
+                        self.tool = crate::tools::Tool::Select;
+                    }
+                } else {
+                    self.tool = crate::tools::Tool::Select;
+                }
+            }
+
+            NextPage => self.page_step(1),
+            PrevPage => self.page_step(-1),
+            FirstPage => {
+                if let Some(t) = self.tab_mut() {
+                    t.go_to(0, None);
+                }
+            }
+            LastPage => {
+                if let Some(t) = self.tab_mut() {
+                    let n = t.page_count();
+                    t.go_to(n.saturating_sub(1), None);
+                }
+            }
+            GoToPage => {
+                self.dialog = Some(Dialog::GoToPage {
+                    input: (page + 1).to_string(),
+                })
+            }
+            Back => {
+                if let Some(t) = self.tab_mut() {
+                    t.back();
+                }
+            }
+            Forward => {
+                if let Some(t) = self.tab_mut() {
+                    t.forward();
+                }
+            }
+
+            ZoomIn => {
+                let z = layout::step_zoom(self.current_zoom(), true);
+                self.set_zoom(ZoomMode::Custom(z));
+            }
+            ZoomOut => {
+                let z = layout::step_zoom(self.current_zoom(), false);
+                self.set_zoom(ZoomMode::Custom(z));
+            }
+            ActualSize => self.set_zoom(ZoomMode::Custom(1.0)),
+            FitWidth => self.set_zoom(ZoomMode::FitWidth),
+            FitPage => self.set_zoom(ZoomMode::FitPage),
+            ViewContinuous | ViewSingle | ViewTwoPage => {
+                let v = match cmd {
+                    ViewSingle => ViewMode::SinglePage,
+                    ViewTwoPage => ViewMode::TwoPage,
+                    _ => ViewMode::Continuous,
+                };
+                if let Some(t) = self.tab_mut() {
+                    t.view = v;
+                    let p = t.current_page;
+                    t.scroll_to_page(p);
+                }
+            }
+            RotateCw | RotateCcw => {
+                let rotation = if cmd == RotateCw {
+                    Rotation::R90
+                } else {
+                    Rotation::R270
+                };
+                let pages = self.target_pages();
+                self.edit(EditOp::RotatePages { pages, rotation });
+            }
+            ToggleSidebar => self.settings.show_sidebar = !self.settings.show_sidebar,
+            ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            Presentation => self.toggle_presentation(ctx),
+            ReadingNormal => self.set_reading_mode(ReadingMode::Normal),
+            ReadingNight => self.set_reading_mode(ReadingMode::Night),
+            ReadingSepia => self.set_reading_mode(ReadingMode::Sepia),
+            ToggleTheme => {
+                let dark = ctx.theme() == egui::Theme::Dark;
+                self.settings.theme = if dark { Theme::Light } else { Theme::Dark };
+            }
+
+            Tool(t) => {
+                self.tool = t;
+                if t == crate::tools::Tool::Signature
+                    && self.signature.is_none()
+                    && self.typed_signature.is_none()
+                {
+                    self.dialog = Some(Dialog::signature(None));
+                }
+            }
+            DeleteSelection => self.delete_selection(),
+
+            OrganizePages => {
+                if let Some(t) = self.tab_mut() {
+                    t.organize = !t.organize;
+                    t.organize_selected.clear();
+                }
+            }
+            InsertBlankPage => {
+                let size = self
+                    .tab()
+                    .and_then(|t| {
+                        t.info
+                            .as_ref()
+                            .and_then(|i| i.page_sizes.get(page).copied())
+                    })
+                    .unwrap_or(pdf_core::Size::new(595.0, 842.0));
+                self.edit(EditOp::InsertBlankPage { at: page + 1, size });
+            }
+            InsertFromFile => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("PDF documents", &["pdf"])
+                    .pick_file()
+                {
+                    self.edit(EditOp::InsertFromFile {
+                        at: page + 1,
+                        path,
+                        password: None,
+                    });
+                }
+            }
+            DeleteCurrentPage => {
+                let pages = self.target_pages();
+                self.edit(EditOp::DeletePages { pages });
+            }
+            DuplicateCurrentPage => self.edit(EditOp::DuplicatePage { page }),
+            ExtractPages => {
+                let input = self.selected_pages_text();
+                self.dialog = Some(Dialog::Extract { input, error: None });
+            }
+            SplitDocument => {
+                self.dialog = Some(Dialog::Split {
+                    every: 1,
+                    error: None,
+                })
+            }
+            MergeFiles => self.merge_dialog(),
+            ExportPng => {
+                let Some(t) = self.tab() else { return };
+                let stem = t
+                    .path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("PNG image", &["png"])
+                    .set_file_name(format!("{stem}-page{}.png", page + 1))
+                    .save_file()
+                {
+                    let id = t.id;
+                    self.send(Request::ExportPng {
+                        id,
+                        page,
+                        scale: 2.0,
+                        dest,
+                    });
+                }
+            }
+            Watermark => self.dialog = Some(Dialog::watermark()),
+            PageNumbers => self.dialog = Some(Dialog::page_numbers()),
+            EditMetadata => {
+                let entries = self
+                    .tab()
+                    .and_then(|t| t.info.as_ref())
+                    .map(|i| {
+                        ["Title", "Author", "Subject", "Keywords"]
+                            .iter()
+                            .map(|k| {
+                                let v = i
+                                    .metadata
+                                    .iter()
+                                    .find(|(mk, _)| mk == k)
+                                    .map(|(_, v)| v.clone());
+                                (k.to_string(), v.unwrap_or_default())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.dialog = Some(Dialog::Metadata { entries });
+            }
+            FlattenForms => self.dialog = Some(Dialog::ConfirmFlatten),
+            ApplyRedactions => {
+                if self.tab().is_some_and(|t| !t.redactions.is_empty()) {
+                    self.dialog = Some(Dialog::ConfirmRedact);
+                } else {
+                    self.toast("Mark areas with the Redact tool first");
+                }
+            }
+            CommandPalette => self.palette = Some(crate::ui::palette::Palette::default()),
+            Shortcuts => self.dialog = Some(Dialog::Shortcuts),
+            About => self.dialog = Some(Dialog::About),
+        }
+    }
+
+    /// Pages targeted by page commands: the organizer selection, else the current page.
+    pub fn target_pages(&self) -> Vec<usize> {
+        let Some(t) = self.tab() else { return vec![] };
+        if t.organize && !t.organize_selected.is_empty() {
+            let mut v: Vec<usize> = t.organize_selected.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            vec![t.current_page]
+        }
+    }
+
+    fn selected_pages_text(&self) -> String {
+        let pages = self.target_pages();
+        crate::util::contiguous_ranges(&pages)
+            .iter()
+            .map(|&(a, b)| {
+                if a == b {
+                    format!("{}", a + 1)
+                } else {
+                    format!("{}-{}", a + 1, b + 1)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn page_step(&mut self, delta: i64) {
+        let Some(t) = self.tab_mut() else { return };
+        let step = if t.view == ViewMode::TwoPage { 2 } else { 1 };
+        let n = t.page_count() as i64;
+        let next = (t.current_page as i64 + delta * step).clamp(0, (n - 1).max(0));
+        t.scroll_to_page(next as usize);
+    }
+
+    fn set_reading_mode(&mut self, m: ReadingMode) {
+        if self.settings.reading_mode != m {
+            self.settings.reading_mode = m;
+            for t in &mut self.tabs {
+                t.invalidate(false);
+                t.thumbnails.clear();
+            }
+        }
+    }
+
+    fn toggle_presentation(&mut self, ctx: &egui::Context) {
+        if let Some((view, zoom, sidebar)) = self.presentation.take() {
+            if let Some(t) = self.tab_mut() {
+                t.view = view;
+                t.zoom = zoom;
+                let p = t.current_page;
+                t.scroll_to_page(p);
+            }
+            self.settings.show_sidebar = sidebar;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        } else if let Some(t) = self.tabs.get_mut(self.active) {
+            self.presentation = Some((t.view, t.zoom, self.settings.show_sidebar));
+            t.view = ViewMode::SinglePage;
+            t.zoom = ZoomMode::FitPage;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    fn delete_selection(&mut self) {
+        let Some(t) = self.tab_mut() else { return };
+        let op = match t.selected.take() {
+            Some(Selected::Annotation { page, index }) => EditOp::DeleteAnnotation { page, index },
+            Some(Selected::Object { page, index }) => EditOp::DeleteObject { page, index },
+            None => {
+                if t.organize && !t.organize_selected.is_empty() {
+                    let pages = t.organize_selected.drain().collect();
+                    EditOp::DeletePages { pages }
+                } else {
+                    return;
+                }
+            }
+        };
+        self.edit(op);
+    }
+
+    fn merge_dialog(&mut self) {
+        let Some(sources) = rfd::FileDialog::new()
+            .set_title("Choose PDF files to merge (in order)")
+            .add_filter("PDF documents", &["pdf"])
+            .pick_files()
+        else {
+            return;
+        };
+        if sources.len() < 2 {
+            self.toast("Choose at least two files to merge");
+            return;
+        }
+        if let Some(mut dest) = rfd::FileDialog::new()
+            .add_filter("PDF documents", &["pdf"])
+            .set_file_name("merged.pdf")
+            .save_file()
+        {
+            if dest.extension().is_none() {
+                dest.set_extension("pdf");
+            }
+            self.send(Request::Merge { sources, dest });
+        }
+    }
+
+    fn print(&mut self) {
+        let Some(t) = self.tab() else { return };
+        if t.edit.dirty {
+            self.toast("Save the document before printing so the printout includes your changes");
+            return;
+        }
+        let path = t.path.clone();
+        if let Err(e) = crate::platform::print_file(&path) {
+            self.toast_error(format!("Printing failed: {e}"));
+        }
+    }
+
+    // ---------- periodic work ----------
+
+    fn check_disk_changes(&mut self) {
+        if self.last_disk_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        let mut reload = Vec::new();
+        let mut notices = Vec::new();
+        for t in &mut self.tabs {
+            let Ok(m) = std::fs::metadata(&t.path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if t.modified_on_disk.is_some_and(|old| old != m) {
+                t.modified_on_disk = Some(m);
+                if t.edit.dirty {
+                    notices.push(format!(
+                        "{} changed on disk; your unsaved edits are kept",
+                        t.title
+                    ));
+                } else {
+                    reload.push(t.id);
+                }
+            }
+        }
+        for id in reload {
+            self.send(Request::Reload { id });
+        }
+        for n in notices {
+            self.toast(n);
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.applied_theme != Some(self.settings.theme) {
+            self.applied_theme = Some(self.settings.theme);
+            ctx.set_theme(match self.settings.theme {
+                Theme::System => egui::ThemePreference::System,
+                Theme::Light => egui::ThemePreference::Light,
+                Theme::Dark => egui::ThemePreference::Dark,
+            });
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let title = match self.tab() {
+            Some(t) => {
+                let doc_title = t
+                    .info
+                    .as_ref()
+                    .and_then(|i| i.title())
+                    .map(|s| format!(" — {s}"))
+                    .unwrap_or_default();
+                format!("{}{doc_title} — PDF Reader", t.display_title())
+            }
+            None => "PDF Reader".to_string(),
+        };
+        if title != self.last_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.allow_close
+            && self.tabs.iter().any(|t| t.edit.dirty)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::ConfirmQuit);
+        }
+    }
+
+    pub fn quit_now(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        for p in dropped {
+            self.open_path(p);
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.text_edit_focused();
+        if self.dialog.is_some() || self.palette.is_some() {
+            return;
+        }
+        // egui matches shortcuts logically (Ctrl+O also matches Ctrl+Shift+O),
+        // so try the shortcuts with the most modifiers first.
+        let mut commands: Vec<Command> = Command::all()
+            .into_iter()
+            .chain([Command::Escape, Command::CommandPalette])
+            .collect();
+        commands.sort_by_key(|c| {
+            std::cmp::Reverse(c.shortcut().map_or(0, |s| {
+                let m = s.modifiers;
+                u8::from(m.shift) + u8::from(m.alt) + u8::from(m.ctrl || m.command || m.mac_cmd)
+            }))
+        });
+        for c in commands {
+            if typing
+                && (c.is_plain_key()
+                    || matches!(
+                        c,
+                        Command::Copy | Command::SelectAll | Command::Undo | Command::Redo
+                    ))
+            {
+                continue;
+            }
+            if let Some(s) = c.shortcut()
+                && ctx.input_mut(|i| i.consume_shortcut(&s))
+            {
+                self.queue(c);
+            }
+        }
+        // Ctrl+1..9 switch tabs (Ctrl+1/2 are fit commands, so use Alt+digit).
+        for (i, key) in [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if ctx.input_mut(|inp| inp.consume_key(egui::Modifiers::ALT, key))
+                && i < self.tabs.len()
+            {
+                self.active = i;
+            }
+        }
+    }
+
+    fn evict_annotations_cache(&mut self) {
+        if let Some((id, rev, _)) = &self.annotations {
+            let stale = self.tab().is_none_or(|t| t.id != *id || t.revision != *rev);
+            if stale {
+                self.annotations = None;
+            }
+        }
+    }
+}
+
+impl eframe::App for ReaderApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+        self.pump_events(&ctx);
+        self.handle_dropped_files(&ctx);
+        self.handle_close_request(&ctx);
+        self.handle_shortcuts(&ctx);
+        self.check_disk_changes();
+        self.evict_annotations_cache();
+
+        crate::ui::draw(self, ui);
+
+        self.run_queued(&ctx);
+        self.update_title(&ctx);
+        if !self.toasts.is_empty()
+            || self
+                .tabs
+                .iter()
+                .any(|t| !t.search.done && !t.search.query.is_empty())
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        // Keep polling the disk occasionally even when idle.
+        ctx.request_repaint_after(Duration::from_secs(2));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        for i in 0..self.tabs.len() {
+            self.remember_tab(i);
+        }
+        self.settings.session = self.tabs.iter().map(|t| t.path.clone()).collect();
+        self.settings.session_active = self.active;
+        eframe::set_value(storage, STORAGE_KEY, &self.settings);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.extreme_bg_color.to_normalized_gamma_f32()
+    }
+}

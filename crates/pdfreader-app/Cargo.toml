@@ -1,0 +1,55 @@
+[package]
+name = "pdfreader-app"
+description = "Fast, feature-rich PDF reader and editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+default-run = "pdfreader"
+
+[[bin]]
+name = "pdfreader"
+path = "src/main.rs"
+
+[features]
+default = []
+# Embed the PDFium library in the executable (single-file distribution).
+bundled-pdfium = []
+
+[dependencies]
+pdf-core.workspace = true
+pdf-engine-pdfium.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+directories.workspace = true
+image.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
+
+[lints]
+workspace = true
+
+[package.metadata.packager]
+product-name = "PDF Reader"
+identifier = "io.github.prasantkumarsahu.pdfreader"
+category = "Productivity"
+icons = ["../../assets/icon.png"]
+formats = ["nsis"]
+before-packaging-command = "cargo build --release -p pdfreader-app --features bundled-pdfium"
+out-dir = "../../dist"
+file-associations = [{ extensions = ["pdf"], mime-type = "application/pdf", description = "PDF document", name = "PDFReader.Document" }]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "../../packaging/nsis/installer.nsi"

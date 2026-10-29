@@ -1,0 +1,5 @@
+/target
+/vendor/pdfium/
+/dist/
+*.pdb
+.DS_Store
