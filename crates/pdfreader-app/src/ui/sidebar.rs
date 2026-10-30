@@ -170,51 +170,59 @@ fn contents(app: &mut ReaderApp, ui: &mut Ui) {
     let (mut add_topics, mut stop_topics) = (false, false);
     let tab = &mut app.tabs[app.active];
     let c = &tab.contents;
-    ui.horizontal(|ui| {
-        if let Some((done, total, ready)) = titling {
-            ui.spinner();
-            ui.weak(if ready {
-                format!("Titling page {}/{total}", (done + 1).min(total))
-            } else {
-                "Loading the AI model…".to_string()
-            });
-        } else if c.done {
-            let n = crate::app::count_nodes(&c.view);
-            ui.weak(format!("{n} entr{}", if n == 1 { "y" } else { "ies" }));
-        } else {
-            ui.spinner();
-            ui.weak(format!(
-                "Analyzing {}/{} pages",
-                c.analyzed,
-                c.total.max(c.analyzed)
-            ));
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            save = ui
-                .add_enabled(
-                    c.done && !c.view.is_empty() && titling.is_none(),
-                    egui::Button::new(icons::BOOKMARK_SIMPLE),
-                )
-                .on_hover_text("Save as bookmarks in the PDF")
-                .clicked();
-            reanalyze = ui
-                .add_enabled(c.done, egui::Button::new(icons::ARROW_CLOCKWISE))
-                .on_hover_text("Analyze again")
-                .clicked();
-            #[cfg(feature = "local-ai")]
-            if titling.is_some() {
-                stop_topics = ui
-                    .button(icons::X)
-                    .on_hover_text("Stop writing topic titles")
+    // `Sides` rather than a right-to-left layout, which would claim the full
+    // width and stop the resizable sidebar from getting narrower.
+    egui::containers::Sides::new()
+        .shrink_left()
+        .truncate()
+        .show(
+            ui,
+            |ui| {
+                if let Some((done, total, ready)) = titling {
+                    ui.spinner();
+                    ui.weak(if ready {
+                        format!("Titling page {}/{total}", (done + 1).min(total))
+                    } else {
+                        "Loading the AI model…".to_string()
+                    });
+                } else if c.done {
+                    let n = crate::app::count_nodes(&c.view);
+                    ui.weak(format!("{n} entr{}", if n == 1 { "y" } else { "ies" }));
+                } else {
+                    ui.spinner();
+                    ui.weak(format!(
+                        "Analyzing {}/{} pages",
+                        c.analyzed,
+                        c.total.max(c.analyzed)
+                    ));
+                }
+            },
+            |ui| {
+                save = ui
+                    .add_enabled(
+                        c.done && !c.view.is_empty() && titling.is_none(),
+                        egui::Button::new(icons::BOOKMARK_SIMPLE),
+                    )
+                    .on_hover_text("Save as bookmarks in the PDF")
                     .clicked();
-            } else {
-                add_topics = ui
-                    .add_enabled(c.done, egui::Button::new(icons::SPARKLE))
-                    .on_hover_text("Add topic titles with local AI")
+                reanalyze = ui
+                    .add_enabled(c.done, egui::Button::new(icons::ARROW_CLOCKWISE))
+                    .on_hover_text("Analyze again")
                     .clicked();
-            }
-        });
-    });
+                #[cfg(feature = "local-ai")]
+                if titling.is_some() {
+                    stop_topics = ui
+                        .button(icons::X)
+                        .on_hover_text("Stop writing topic titles")
+                        .clicked();
+                } else {
+                    add_topics = ui
+                        .add_enabled(c.done, egui::Button::new(icons::SPARKLE))
+                        .on_hover_text("Add topic titles with local AI")
+                        .clicked();
+                }
+            },
+        );
     ui.separator();
     if c.done && c.view.is_empty() && titling.is_none() {
         ui.weak(if c.lines.is_empty() {
@@ -274,7 +282,7 @@ fn outline_node(
         RichText::new(&label)
     };
     if node.children.is_empty() {
-        let r = ui.selectable_label(is_current, text);
+        let r = ui.add(egui::Button::selectable(is_current, text).wrap());
         if r.clicked() {
             *go = node.page;
         }
@@ -282,7 +290,11 @@ fn outline_node(
         let id = ui.make_persistent_id(&path);
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
-                if ui.selectable_label(is_current, text).clicked() {
+                // Wrap so long titles don't set a minimum sidebar width.
+                if ui
+                    .add(egui::Button::selectable(is_current, text).wrap())
+                    .clicked()
+                {
                     *go = node.page;
                 }
             })

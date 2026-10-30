@@ -151,9 +151,23 @@ pub fn viewer(app: &mut ReaderApp, ui: &mut Ui) {
     }
 
     let total = tab.layout.total;
+    let canvas_salt = ("viewer-canvas", tab.id.0);
     let output = area.show_viewport(ui, |ui, viewport| {
-        let (canvas, resp) =
-            ui.allocate_exact_size(vec2(total.w, total.h), Sense::click_and_drag());
+        let (canvas, _) = ui.allocate_exact_size(vec2(total.w, total.h), Sense::hover());
+        // The side panels' resize handles reach a few points into this area;
+        // keep the canvas out of that strip so dragging a panel edge resizes
+        // the panel instead of panning or selecting text.
+        let grab = ui.style().interaction.resize_grab_radius_side;
+        let clip = ui.clip_rect();
+        let hit = canvas.intersect(ERect::from_x_y_ranges(
+            clip.min.x + grab..=clip.max.x - grab,
+            clip.y_range(),
+        ));
+        let resp = ui.interact(
+            hit,
+            ui.make_persistent_id(canvas_salt),
+            Sense::click_and_drag(),
+        );
         let origin = canvas.min;
         let painter = ui.painter_at(ui.clip_rect());
         let visible_top = viewport.min.y;
