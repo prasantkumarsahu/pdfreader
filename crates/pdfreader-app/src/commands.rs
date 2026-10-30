@@ -21,6 +21,12 @@ pub enum Command {
     Reload,
     Print,
     Properties,
+    ShowContents,
+    SaveContentsAsBookmarks,
+    #[cfg_attr(not(feature = "local-ai"), allow(dead_code))]
+    AddTopicTitles,
+    #[cfg_attr(not(feature = "local-ai"), allow(dead_code))]
+    LocalAiModel,
     Quit,
 
     Undo,
@@ -95,6 +101,10 @@ impl Command {
             Reload => "Reload from disk".into(),
             Print => "Print…".into(),
             Properties => "Document properties".into(),
+            ShowContents => "Show automatic contents".into(),
+            SaveContentsAsBookmarks => "Save automatic contents as bookmarks".into(),
+            AddTopicTitles => "Add topic titles with local AI".into(),
+            LocalAiModel => "Local AI model…".into(),
             Quit => "Quit".into(),
             Undo => "Undo".into(),
             Redo => "Redo".into(),
@@ -225,6 +235,12 @@ impl Command {
             Reload,
             Print,
             Properties,
+            ShowContents,
+            SaveContentsAsBookmarks,
+            #[cfg(feature = "local-ai")]
+            AddTopicTitles,
+            #[cfg(feature = "local-ai")]
+            LocalAiModel,
             Undo,
             Redo,
             Copy,
@@ -288,6 +304,7 @@ impl Command {
                 | NewBlank
                 | CreateFromFiles
                 | CreateFromClipboard
+                | LocalAiModel
                 | Quit
                 | NextTab
                 | PrevTab

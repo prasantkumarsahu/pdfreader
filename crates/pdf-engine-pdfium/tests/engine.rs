@@ -474,3 +474,116 @@ fn create_documents() {
 
     engine.send(Request::Shutdown);
 }
+
+/// Info from the next change to document `id`.
+fn changed_info(engine: &Engine, id: DocId) -> DocInfo {
+    wait(engine, |e| match e {
+        Event::Changed { id: got, info, .. } if got == id => Some(info),
+        _ => None,
+    })
+}
+
+#[test]
+fn automatic_contents_and_bookmarks() {
+    let _guard = lock();
+    let dir = temp_dir().join("contents");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let engine = Engine::start(None, || {}).expect("engine");
+    let id = DocId(20);
+    create(
+        &engine,
+        id,
+        vec![CreateSource::Blank {
+            count: 3,
+            style: PaperStyle::Plain,
+        }],
+        ImageFit::FitToPage,
+    );
+    changed_info(&engine, id);
+
+    // Headings in large bold type, each followed by ordinary body text.
+    let body = TextStyle {
+        font: StdFont::Helvetica,
+        size: 10.0,
+        color: Color::BLACK,
+    };
+    let heading = |size| TextStyle {
+        font: StdFont::HelveticaBold,
+        size,
+        ..body.clone()
+    };
+    let mut ops = Vec::new();
+    for (page, y, text, style) in [
+        (0, 80.0, "1 Introduction", heading(18.0)),
+        (0, 260.0, "1.1 Scope", heading(13.0)),
+        (2, 80.0, "2 Methods", heading(18.0)),
+    ] {
+        ops.push(EditOp::AddText {
+            page,
+            at: Point::new(72.0, y),
+            text: text.into(),
+            style,
+        });
+        for i in 0..8 {
+            ops.push(EditOp::AddText {
+                page,
+                at: Point::new(72.0, y + 30.0 + i as f32 * 14.0),
+                text: "Ordinary body text runs across the page in sentences, like this one does."
+                    .into(),
+                style: body.clone(),
+            });
+        }
+    }
+    for op in ops {
+        engine.send(Request::Edit { id, op });
+        changed_info(&engine, id);
+    }
+
+    engine.send(Request::AnalyzeContents { id, generation: 1 });
+    let mut lines = Vec::new();
+    wait(&engine, |e| match e {
+        Event::ContentsProgress {
+            lines: batch, done, ..
+        } => {
+            lines.extend(batch);
+            done.then_some(())
+        }
+        _ => None,
+    });
+    let sizes = vec![PaperSize::A4.size_pt(); 3];
+    let outline = pdf_core::toc::build_contents(&lines, &sizes);
+    let titles: Vec<(&str, Option<usize>, usize)> = outline
+        .iter()
+        .map(|n| (n.title.as_str(), n.page, n.children.len()))
+        .collect();
+    assert_eq!(
+        titles,
+        [("1 Introduction", Some(0), 1), ("2 Methods", Some(2), 0)]
+    );
+    assert_eq!(outline[0].children[0].title, "1.1 Scope");
+
+    // Saving them as bookmarks is an undoable edit that survives a save.
+    engine.send(Request::Edit {
+        id,
+        op: EditOp::SetOutline {
+            outline: outline.clone(),
+        },
+    });
+    assert_eq!(changed_info(&engine, id).outline, outline);
+    let out = dir.join("bookmarked.pdf");
+    engine.send(Request::Save {
+        id,
+        path: Some(out.clone()),
+    });
+    wait(&engine, |e| matches!(e, Event::Saved { .. }).then_some(()));
+    let reopened = pdf_engine_pdfium::open_blocking(&out, None).expect("reopen");
+    assert_eq!(reopened.outline, outline);
+    // Saving also reports a change; the undo's is the one with no outline.
+    engine.send(Request::Undo { id });
+    wait(&engine, |e| match e {
+        Event::Changed { id: got, info, .. } if got == id && info.outline.is_empty() => Some(()),
+        _ => None,
+    });
+
+    engine.send(Request::Shutdown);
+}

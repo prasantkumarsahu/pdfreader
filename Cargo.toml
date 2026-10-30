@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/pdf-core", "crates/pdf-engine-pdfium", "crates/pdfreader-app", "xtask"]
+members = [
+    "crates/pdf-ai",
+    "crates/pdf-core",
+    "crates/pdf-engine-pdfium",
+    "crates/pdfreader-app",
+    "xtask",
+]
 default-members = ["crates/pdfreader-app"]
 
 [workspace.package]
@@ -15,6 +21,7 @@ keywords = ["pdf", "reader", "viewer", "editor", "egui"]
 categories = ["gui", "graphics"]
 
 [workspace.dependencies]
+pdf-ai = { path = "crates/pdf-ai" }
 pdf-core = { path = "crates/pdf-core" }
 pdf-engine-pdfium = { path = "crates/pdf-engine-pdfium" }
 pdfium-render = "0.9"
@@ -34,6 +41,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 epaint_default_fonts = "0.37"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 lopdf = "0.46"
+# Optional local AI (topic titles): CPU inference of a small downloaded model.
+candle-core = "0.11"
+candle-transformers = "0.11"
+tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+ureq = "3"
+sha1 = "0.11"
+sha2 = "0.11"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

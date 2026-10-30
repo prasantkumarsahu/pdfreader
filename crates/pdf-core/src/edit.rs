@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::geom::{Color, Point, Rect, Rotation, Size};
+use crate::model::OutlineNode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MarkupKind {
@@ -242,6 +243,10 @@ pub enum EditOp {
     SetMetadata {
         entries: Vec<(String, String)>,
     },
+    /// Replaces the document outline (bookmarks); empty removes it.
+    SetOutline {
+        outline: Vec<OutlineNode>,
+    },
 }
 
 impl EditOp {
@@ -289,6 +294,7 @@ impl EditOp {
             EditOp::PageNumbers { .. } => "Page numbers",
             EditOp::Redact { .. } => "Redact",
             EditOp::SetMetadata { .. } => "Edit properties",
+            EditOp::SetOutline { .. } => "Set bookmarks",
         }
     }
 
@@ -326,7 +332,7 @@ impl EditOp {
             | SetFieldText { page, .. }
             | SetFieldChecked { page, .. }
             | Redact { page, .. } => Some(vec![*page]),
-            SetMetadata { .. } => Some(vec![]),
+            SetMetadata { .. } | SetOutline { .. } => Some(vec![]),
             _ => None,
         }
     }

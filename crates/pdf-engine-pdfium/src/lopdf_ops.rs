@@ -2,7 +2,7 @@
 //! with `lopdf` and then reloaded into PDFium.
 
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
-use pdf_core::PdfError;
+use pdf_core::{OutlineNode, PdfError};
 
 const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 
@@ -114,6 +114,94 @@ pub fn set_metadata(bytes: &[u8], entries: &[(String, String)]) -> Result<Vec<u8
         }
     }
     save(doc)
+}
+
+/// Replaces the outline (bookmarks). Items with children start collapsed,
+/// and the viewer is asked to show the outline when the file opens.
+pub fn set_outline(bytes: &[u8], nodes: &[OutlineNode]) -> Result<Vec<u8>, PdfError> {
+    let mut doc = load(bytes)?;
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    let root = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|e| PdfError::Other(format!("missing document catalog: {e}")))?;
+    let outlines = doc.new_object_id();
+    let (first, last) = add_outline_items(&mut doc, nodes, outlines, &pages, 0);
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"Outlines".to_vec()));
+    if let (Some(first), Some(last)) = (first, last) {
+        dict.set("First", Object::Reference(first));
+        dict.set("Last", Object::Reference(last));
+    }
+    dict.set("Count", Object::Integer(nodes.len() as i64));
+    doc.objects.insert(outlines, Object::Dictionary(dict));
+    let catalog = doc
+        .get_dictionary_mut(root)
+        .map_err(|e| PdfError::Other(format!("invalid document catalog: {e}")))?;
+    if nodes.is_empty() {
+        catalog.remove(b"Outlines");
+        if catalog
+            .get(b"PageMode")
+            .and_then(Object::as_name)
+            .is_ok_and(|m| m == b"UseOutlines")
+        {
+            catalog.remove(b"PageMode");
+        }
+    } else {
+        catalog.set("Outlines", Object::Reference(outlines));
+        catalog.set("PageMode", Object::Name(b"UseOutlines".to_vec()));
+    }
+    // Drops the previous outline tree, now unreferenced.
+    doc.prune_objects();
+    save(doc)
+}
+
+/// Writes one level of outline items under `parent`; returns the first and
+/// last item ids.
+fn add_outline_items(
+    doc: &mut Document,
+    nodes: &[OutlineNode],
+    parent: ObjectId,
+    pages: &[ObjectId],
+    depth: usize,
+) -> (Option<ObjectId>, Option<ObjectId>) {
+    if depth > 32 {
+        return (None, None);
+    }
+    let ids: Vec<ObjectId> = nodes.iter().map(|_| doc.new_object_id()).collect();
+    for (i, node) in nodes.iter().enumerate() {
+        let mut item = Dictionary::new();
+        item.set("Title", text_string(&node.title));
+        item.set("Parent", Object::Reference(parent));
+        if i > 0 {
+            item.set("Prev", Object::Reference(ids[i - 1]));
+        }
+        if let Some(next) = ids.get(i + 1) {
+            item.set("Next", Object::Reference(*next));
+        }
+        if let Some(page) = node.page.and_then(|p| pages.get(p)) {
+            item.set(
+                "Dest",
+                Object::Array(vec![
+                    Object::Reference(*page),
+                    Object::Name(b"XYZ".to_vec()),
+                    Object::Null,
+                    Object::Null,
+                    Object::Null,
+                ]),
+            );
+        }
+        let (first, last) = add_outline_items(doc, &node.children, ids[i], pages, depth + 1);
+        if let (Some(first), Some(last)) = (first, last) {
+            item.set("First", Object::Reference(first));
+            item.set("Last", Object::Reference(last));
+            // Negative: closed, with this many children shown when opened.
+            item.set("Count", Object::Integer(-(node.children.len() as i64)));
+        }
+        doc.objects.insert(ids[i], Object::Dictionary(item));
+    }
+    (ids.first().copied(), ids.last().copied())
 }
 
 /// PDF text string: PDFDocEncoding-compatible ASCII as-is, otherwise UTF-16BE with BOM.

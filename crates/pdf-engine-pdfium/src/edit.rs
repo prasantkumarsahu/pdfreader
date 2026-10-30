@@ -549,6 +549,15 @@ pub fn apply(ctx: &Ctx<'_>, doc: &mut Doc, op: &EditOp) -> Result<Outcome, PdfEr
                     .map_err(map_err)?,
             )))
         }
+        SetOutline { outline } => {
+            let bytes = doc.save_to_bytes().map_err(map_err)?;
+            let updated = lopdf_ops::set_outline(&bytes, outline)?;
+            Ok(Outcome::Replace(Box::new(
+                ctx.pdfium
+                    .load_pdf_from_byte_vec(updated, ctx.password)
+                    .map_err(map_err)?,
+            )))
+        }
     }
 }
 

@@ -19,7 +19,9 @@ pub fn sidebar(app: &mut ReaderApp, ui: &mut Ui) {
         ui.selectable_value(tab, SidebarTab::Thumbnails, icons::IMAGE)
             .on_hover_text("Pages");
         ui.selectable_value(tab, SidebarTab::Outline, icons::TREE_STRUCTURE)
-            .on_hover_text("Outline");
+            .on_hover_text("Outline (bookmarks)");
+        ui.selectable_value(tab, SidebarTab::Contents, icons::LIST_BULLETS)
+            .on_hover_text("Contents (auto-detected)");
         ui.selectable_value(tab, SidebarTab::Annotations, icons::CHAT_TEXT)
             .on_hover_text("Annotations");
         ui.selectable_value(tab, SidebarTab::Search, icons::MAGNIFYING_GLASS)
@@ -29,6 +31,7 @@ pub fn sidebar(app: &mut ReaderApp, ui: &mut Ui) {
     match app.settings.sidebar_tab {
         SidebarTab::Thumbnails => thumbnails(app, ui),
         SidebarTab::Outline => outline(app, ui),
+        SidebarTab::Contents => contents(app, ui),
         SidebarTab::Annotations => annotations(app, ui),
         SidebarTab::Search => search_results(app, ui),
     }
@@ -122,6 +125,9 @@ fn outline(app: &mut ReaderApp, ui: &mut Ui) {
     let Some(info) = &tab.info else { return };
     if info.outline.is_empty() {
         ui.weak("This document has no outline.");
+        if ui.link("Generate contents automatically →").clicked() {
+            app.settings.sidebar_tab = SidebarTab::Contents;
+        }
         return;
     }
     let nodes = info.outline.clone();
@@ -131,11 +137,121 @@ fn outline(app: &mut ReaderApp, ui: &mut Ui) {
         .auto_shrink(false)
         .show(ui, |ui| {
             for (i, n) in nodes.iter().enumerate() {
-                outline_node(ui, n, &mut go, i.to_string(), tab.current_page);
+                outline_node(ui, n, &mut go, format!("outline/{i}"), tab.current_page);
             }
         });
     if let Some(p) = go {
         tab.go_to(p, None);
+    }
+}
+
+fn contents(app: &mut ReaderApp, ui: &mut Ui) {
+    let Some(tab) = app.tabs.get(app.active) else {
+        return;
+    };
+    if tab.info.is_none() {
+        return;
+    }
+    if tab.contents.revision != Some(tab.revision) {
+        app.analyze_contents();
+    }
+    let mut reanalyze = false;
+    let mut save = false;
+    // (done, total, model loaded) of a topic run for this tab.
+    #[cfg(feature = "local-ai")]
+    let titling = app
+        .topic_job
+        .as_ref()
+        .filter(|j| Some(j.doc) == app.tab().map(|t| t.id))
+        .map(|j| (j.done, j.total, j.ready));
+    #[cfg(not(feature = "local-ai"))]
+    let titling: Option<(usize, usize, bool)> = None;
+    #[cfg(feature = "local-ai")]
+    let (mut add_topics, mut stop_topics) = (false, false);
+    let tab = &mut app.tabs[app.active];
+    let c = &tab.contents;
+    ui.horizontal(|ui| {
+        if let Some((done, total, ready)) = titling {
+            ui.spinner();
+            ui.weak(if ready {
+                format!("Titling page {}/{total}", (done + 1).min(total))
+            } else {
+                "Loading the AI model…".to_string()
+            });
+        } else if c.done {
+            let n = crate::app::count_nodes(&c.view);
+            ui.weak(format!("{n} entr{}", if n == 1 { "y" } else { "ies" }));
+        } else {
+            ui.spinner();
+            ui.weak(format!(
+                "Analyzing {}/{} pages",
+                c.analyzed,
+                c.total.max(c.analyzed)
+            ));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            save = ui
+                .add_enabled(
+                    c.done && !c.view.is_empty() && titling.is_none(),
+                    egui::Button::new(icons::BOOKMARK_SIMPLE),
+                )
+                .on_hover_text("Save as bookmarks in the PDF")
+                .clicked();
+            reanalyze = ui
+                .add_enabled(c.done, egui::Button::new(icons::ARROW_CLOCKWISE))
+                .on_hover_text("Analyze again")
+                .clicked();
+            #[cfg(feature = "local-ai")]
+            if titling.is_some() {
+                stop_topics = ui
+                    .button(icons::X)
+                    .on_hover_text("Stop writing topic titles")
+                    .clicked();
+            } else {
+                add_topics = ui
+                    .add_enabled(c.done, egui::Button::new(icons::SPARKLE))
+                    .on_hover_text("Add topic titles with local AI")
+                    .clicked();
+            }
+        });
+    });
+    ui.separator();
+    if c.done && c.view.is_empty() && titling.is_none() {
+        ui.weak(if c.lines.is_empty() {
+            "No text found. Scanned pages need OCR, which is not supported."
+        } else if cfg!(feature = "local-ai") {
+            "No headings found in this document. Try topic titles from the local AI."
+        } else {
+            "No headings found in this document."
+        });
+    }
+    let nodes = c.view.clone();
+    let mut go = None;
+    egui::ScrollArea::vertical()
+        .id_salt(("contents", tab.id.0))
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            for (i, n) in nodes.iter().enumerate() {
+                outline_node(ui, n, &mut go, format!("contents/{i}"), tab.current_page);
+            }
+        });
+    if let Some(p) = go {
+        tab.go_to(p, None);
+    }
+    if reanalyze {
+        app.analyze_contents();
+    }
+    if save {
+        app.save_contents_as_bookmarks();
+    }
+    #[cfg(feature = "local-ai")]
+    {
+        if add_topics {
+            app.queue(crate::commands::Command::AddTopicTitles);
+        }
+        if stop_topics {
+            app.topic_job = None;
+        }
     }
 }
 
@@ -163,7 +279,7 @@ fn outline_node(
             *go = node.page;
         }
     } else {
-        let id = ui.make_persistent_id(("outline", &path));
+        let id = ui.make_persistent_id(&path);
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
             .show_header(ui, |ui| {
                 if ui.selectable_label(is_current, text).clicked() {

@@ -7,6 +7,7 @@ pub mod geom;
 pub mod layout;
 pub mod model;
 pub mod text;
+pub mod toc;
 
 pub use create::{CreateSource, CreateSpec, ImageFit, PageSetup, PaperSize, PaperStyle};
 pub use edit::{EditOp, History, MarkupKind, ShapeKind, StampPosition, StdFont, TextStyle};

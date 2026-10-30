@@ -20,6 +20,9 @@ path = "src/main.rs"
 default = []
 # Embed the PDFium library in the executable (single-file distribution).
 bundled-pdfium = []
+# Optional local AI that writes topic titles for pages without headings.
+# The model itself is downloaded on request, never bundled.
+local-ai = ["dep:pdf-ai", "dep:ureq", "dep:sha1", "dep:sha2"]
 
 [dependencies]
 pdf-core.workspace = true
@@ -34,6 +37,10 @@ tracing-subscriber.workspace = true
 directories.workspace = true
 image.workspace = true
 arboard.workspace = true
+pdf-ai = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 
 [build-dependencies]
 winresource = "0.1"
@@ -47,8 +54,10 @@ identifier = "io.github.prasantkumarsahu.pdfreader"
 category = "Productivity"
 icons = ["../../assets/icon.png"]
 formats = ["nsis"]
-before-packaging-command = "cargo build --release -p pdfreader-app --features bundled-pdfium"
+before-packaging-command = "cargo build --release -p pdfreader-app --features bundled-pdfium,local-ai"
 out-dir = "../../dist"
+# The AVX2 AI helper, built by `cargo xtask dist`.
+resources = [{ src = "../../target/avx2/release/pdfreader-ai.exe", target = "pdfreader-ai.exe" }]
 file-associations = [{ extensions = ["pdf"], mime-type = "application/pdf", description = "PDF document", name = "PDFReader.Document" }]
 
 [package.metadata.packager.nsis]

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use pdf_core::{
     AnnotationInfo, CreateSpec, DocId, DocInfo, EditOp, PageDetail, PdfError, SearchHit,
-    SearchOptions,
+    SearchOptions, TextLine,
 };
 use pdfium_render::prelude::*;
 
@@ -95,6 +95,11 @@ pub enum Request {
     },
     CancelSearch {
         id: DocId,
+    },
+    /// Read every page's text lines for automatic contents, in the background.
+    AnalyzeContents {
+        id: DocId,
+        generation: u64,
     },
     Edit {
         id: DocId,
@@ -178,6 +183,15 @@ pub enum Event {
         generation: u64,
         hits: Vec<SearchHit>,
         searched: usize,
+        total: usize,
+        done: bool,
+    },
+    /// Text lines of the next batch of pages for automatic contents.
+    ContentsProgress {
+        id: DocId,
+        generation: u64,
+        lines: Vec<TextLine>,
+        analyzed: usize,
         total: usize,
         done: bool,
     },
@@ -324,4 +338,22 @@ pub fn open_blocking(path: &Path, password: Option<&str>) -> Result<DocInfo, Pdf
     let mut info = extract::doc_info(&doc);
     info.file_size = len;
     Ok(info)
+}
+
+/// Opens a document synchronously and returns its info with the text lines
+/// of every page. Intended for command-line tools such as `xtask train-toc`.
+pub fn text_lines_blocking(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<(DocInfo, Vec<TextLine>), PdfError> {
+    let pdfium = bind(None)?;
+    let bytes = std::fs::read(path).map_err(|e| PdfError::Io(e.to_string()))?;
+    let doc = pdfium
+        .load_pdf_from_byte_vec(bytes, password)
+        .map_err(convert::map_err)?;
+    let info = extract::doc_info(&doc);
+    let lines = (0..info.page_count())
+        .flat_map(|p| extract::page_lines(&doc, p))
+        .collect();
+    Ok((info, lines))
 }

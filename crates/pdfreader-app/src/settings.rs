@@ -42,6 +42,8 @@ pub enum SidebarTab {
     #[default]
     Thumbnails,
     Outline,
+    /// Chapters and topics detected automatically.
+    Contents,
     Annotations,
     Search,
 }

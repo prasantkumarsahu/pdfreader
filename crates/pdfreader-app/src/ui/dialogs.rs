@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use egui::{Color32, DragValue, Grid, Id, Modal, RichText, Sense, Stroke, TextEdit, Ui, vec2};
 use pdf_core::edit::StampPosition;
 use pdf_core::{
-    Color, CreateSource, CreateSpec, DocId, EditOp, ImageFit, PaperSize, PaperStyle, Point, Rect,
-    StdFont, TextStyle,
+    Color, CreateSource, CreateSpec, DocId, EditOp, ImageFit, OutlineNode, PaperSize, PaperStyle,
+    Point, Rect, StdFont, TextStyle,
 };
 use pdf_engine_pdfium::Request;
 
@@ -101,6 +101,16 @@ pub enum Dialog {
     ConfirmReload,
     ConfirmRedact,
     ConfirmFlatten,
+    ConfirmBookmarks {
+        outline: Vec<OutlineNode>,
+        existing: usize,
+    },
+    /// Download, status and removal of the local AI model; `then_title`
+    /// starts topic titling once the model is ready.
+    #[cfg(feature = "local-ai")]
+    LocalAi {
+        then_title: bool,
+    },
     Shortcuts,
     About,
 }
@@ -152,6 +162,98 @@ impl Dialog {
 enum Outcome {
     Keep,
     Close,
+}
+
+#[cfg(feature = "local-ai")]
+fn local_ai(app: &mut ReaderApp, ui: &mut Ui, then_title: bool) -> Outcome {
+    use crate::ai;
+    const MB: u64 = 1_000_000;
+    ui.heading("Local AI model");
+    ui.label(format!(
+        "Topic titles are written by {}, a small language model that runs on          this computer. Page text never leaves your device.",
+        ai::MODEL_NAME
+    ));
+    ui.add_space(4.0);
+    Grid::new("local-ai").num_columns(2).show(ui, |ui| {
+        ui.weak("Download");
+        ui.label(format!("{} MB, once", ai::download_size() / MB));
+        ui.end_row();
+        ui.weak("Source");
+        ui.label("Hugging Face (Qwen), checked against published checksums");
+        ui.end_row();
+        ui.weak("License");
+        ui.label(ai::MODEL_LICENSE);
+        ui.end_row();
+        if let Some(dir) = ai::model_dir() {
+            ui.weak("Folder");
+            ui.label(dir.display().to_string());
+            ui.end_row();
+        }
+    });
+    ui.add_space(8.0);
+    if let Some(download) = &app.ai_download {
+        let p = download.progress();
+        if !p.finished {
+            let total = p.total.max(1);
+            ui.add(
+                egui::ProgressBar::new(p.done as f32 / total as f32).text(format!(
+                    "{} of {} MB",
+                    p.done / MB,
+                    total / MB
+                )),
+            );
+            ui.add_space(8.0);
+            if ui.button("Cancel download").clicked() {
+                app.ai_download = None;
+            }
+            return Outcome::Keep;
+        }
+        app.ai_download = None;
+        match p.error {
+            Some(e) if e == "cancelled" => {}
+            Some(e) => app.toast_error(format!("Model download failed: {e}")),
+            None if then_title => {
+                app.queue(Command::AddTopicTitles);
+                return Outcome::Close;
+            }
+            None => app.toast("Local AI model installed"),
+        }
+    }
+    if ai::installed() {
+        ui.label("Installed and ready.");
+        ui.add_space(8.0);
+        let mut outcome = Outcome::Keep;
+        ui.horizontal(|ui| {
+            if then_title
+                && ui
+                    .button(RichText::new("Add topic titles").strong())
+                    .clicked()
+            {
+                app.queue(Command::AddTopicTitles);
+                outcome = Outcome::Close;
+            }
+            if ui.button("Remove model").clicked() {
+                app.topic_job = None;
+                match ai::remove() {
+                    Ok(()) => app.toast("Local AI model removed"),
+                    Err(e) => app.toast_error(format!("Could not remove the model: {e}")),
+                }
+            }
+            if ui.button("Close").clicked() {
+                outcome = Outcome::Close;
+            }
+        });
+        return outcome;
+    }
+    let label = format!("Download {} MB", ai::download_size() / MB);
+    let (ok, cancel) = buttons(ui, &label, true);
+    if ok {
+        app.ai_download = Some(ai::Download::start(ui.ctx().clone()));
+    }
+    if cancel {
+        return Outcome::Close;
+    }
+    Outcome::Keep
 }
 
 fn buttons(ui: &mut Ui, ok: &str, enabled: bool) -> (bool, bool) {
@@ -845,6 +947,28 @@ fn body(app: &mut ReaderApp, ui: &mut Ui, dialog: &mut Dialog) -> Outcome {
                 return Outcome::Close;
             }
         }
+        Dialog::ConfirmBookmarks { outline, existing } => {
+            ui.heading("Replace bookmarks");
+            ui.label(format!(
+                "This document already has {existing} bookmark{}. Replace {} with the {} automatic entr{}?",
+                if *existing == 1 { "" } else { "s" },
+                if *existing == 1 { "it" } else { "them" },
+                crate::app::count_nodes(outline),
+                if crate::app::count_nodes(outline) == 1 { "y" } else { "ies" },
+            ));
+            let (ok, cancel) = buttons(ui, "Replace", true);
+            if ok {
+                app.edit(EditOp::SetOutline {
+                    outline: std::mem::take(outline),
+                });
+                return Outcome::Close;
+            }
+            if cancel {
+                return Outcome::Close;
+            }
+        }
+        #[cfg(feature = "local-ai")]
+        Dialog::LocalAi { then_title } => return local_ai(app, ui, *then_title),
         Dialog::Shortcuts => {
             ui.heading("Keyboard shortcuts");
             egui::ScrollArea::vertical()

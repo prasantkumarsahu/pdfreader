@@ -4,11 +4,15 @@
 //!   into `vendor/pdfium/`.
 //! - `dist` builds the release binary (with PDFium embedded) and, when
 //!   `cargo-packager` is installed, the platform installer.
+//! - `train-toc <dir>` fits the automatic-contents heading classifier on PDFs
+//!   that have bookmarks; `train-toc --explain <file.pdf>` prints line scores.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+
+mod train_toc;
 
 /// Pinned PDFium release from <https://github.com/bblanchon/pdfium-binaries>.
 const PDFIUM_RELEASE: &str = "chromium/8125";
@@ -18,8 +22,9 @@ fn main() -> Result<()> {
     match task.as_str() {
         "fetch-pdfium" => fetch_pdfium(),
         "dist" => dist(),
+        "train-toc" => train_toc::run(std::env::args().skip(2).collect()),
         _ => {
-            eprintln!("usage: cargo xtask <fetch-pdfium | dist>");
+            eprintln!("usage: cargo xtask <fetch-pdfium | dist | train-toc>");
             Ok(())
         }
     }
@@ -99,7 +104,7 @@ fn dist() -> Result<()> {
         "-p",
         "pdfreader-app",
         "--features",
-        "bundled-pdfium",
+        "bundled-pdfium,local-ai",
     ]))?;
 
     let out = root.join("dist");
@@ -111,6 +116,30 @@ fn dist() -> Result<()> {
     };
     std::fs::copy(root.join("target").join("release").join(exe), out.join(exe))?;
     println!("portable binary: {}", out.join(exe).display());
+
+    // candle only uses its fast quantized kernels when AVX2 is enabled at
+    // compile time, so the AI helper is built separately with it; the app
+    // runs it only on CPUs that support AVX2.
+    let helper = if cfg!(windows) {
+        "pdfreader-ai.exe"
+    } else {
+        "pdfreader-ai"
+    };
+    let avx2 = root.join("target").join("avx2");
+    run(Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .env("RUSTFLAGS", "-C target-feature=+avx2,+fma,+f16c")
+        .env("CARGO_TARGET_DIR", &avx2)
+        .args([
+            "build",
+            "--release",
+            "-p",
+            "pdf-ai",
+            "--bin",
+            "pdfreader-ai",
+        ]))?;
+    std::fs::copy(avx2.join("release").join(helper), out.join(helper))?;
+    println!("AI helper (AVX2): {}", out.join(helper).display());
 
     let packager = Command::new("cargo-packager").arg("--version").output();
     if packager.is_ok_and(|o| o.status.success()) {

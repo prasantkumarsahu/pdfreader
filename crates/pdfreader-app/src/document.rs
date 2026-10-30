@@ -7,7 +7,9 @@ use std::time::SystemTime;
 
 use egui::{TextureHandle, Vec2};
 use pdf_core::layout::{Layout, ViewMode, ZoomMode};
-use pdf_core::{DocId, DocInfo, PageDetail, Point, Rect, SearchHit, SearchOptions};
+use pdf_core::{
+    DocId, DocInfo, OutlineNode, PageDetail, Point, Rect, SearchHit, SearchOptions, TextLine,
+};
 use pdf_engine_pdfium::{EditState, RenderMode};
 
 pub struct PageTexture {
@@ -29,6 +31,44 @@ pub struct SearchState {
     pub done: bool,
     pub visible: bool,
     pub focus_request: bool,
+}
+
+/// Automatic contents: text lines collected in the background, then
+/// turned into chapters and sections.
+#[derive(Default)]
+pub struct ContentsState {
+    pub generation: u64,
+    /// Document revision the lines belong to; `None` until first analyzed.
+    pub revision: Option<u64>,
+    pub lines: Vec<TextLine>,
+    pub analyzed: usize,
+    pub total: usize,
+    pub done: bool,
+    /// Headings found by the layout model.
+    pub result: Vec<OutlineNode>,
+    /// Topic titles from the local AI, (page, title) in page order.
+    pub topics: Vec<(usize, String)>,
+    /// What the Contents tab shows: headings plus merged topics.
+    pub view: Vec<OutlineNode>,
+}
+
+/// Prefix that marks AI-written topics in the Contents tab.
+pub const TOPIC_MARK: &str = concat!("\u{E6A2}", " ");
+
+impl ContentsState {
+    pub fn refresh_view(&mut self) {
+        self.view = if self.topics.is_empty() {
+            self.result.clone()
+        } else {
+            let merged = pdf_core::toc::merge_topics(&self.topics);
+            pdf_core::toc::with_topics(&self.result, &merged, TOPIC_MARK)
+        };
+    }
+
+    /// The displayed contents without topic marks, for saving as bookmarks.
+    pub fn outline(&self) -> Vec<OutlineNode> {
+        pdf_core::toc::strip_mark(&self.view, TOPIC_MARK)
+    }
 }
 
 /// Text selection on a single page (inclusive glyph range).
@@ -104,6 +144,7 @@ pub struct DocTab {
 
     // interaction
     pub search: SearchState,
+    pub contents: ContentsState,
     pub selection: Option<TextSelection>,
     pub selected: Option<Selected>,
     pub gesture: Option<Gesture>,
@@ -154,6 +195,7 @@ impl DocTab {
             pending_thumb: HashSet::new(),
             pending_detail: HashMap::new(),
             search: SearchState::default(),
+            contents: ContentsState::default(),
             selection: None,
             selected: None,
             gesture: None,

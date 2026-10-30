@@ -28,6 +28,11 @@ struct SearchJob {
     next_page: usize,
 }
 
+struct ContentsJob {
+    generation: u64,
+    next_page: usize,
+}
+
 struct OpenDoc {
     doc: Doc,
     /// `None` for documents created in memory and not yet saved.
@@ -40,6 +45,7 @@ struct OpenDoc {
     saved_state: u64,
     history: History<Snapshot>,
     search: Option<SearchJob>,
+    contents: Option<ContentsJob>,
 }
 
 impl OpenDoc {
@@ -81,7 +87,10 @@ pub fn run(
     };
     let mut queue: VecDeque<Request> = VecDeque::new();
     loop {
-        let searching = w.docs.values().any(|d| d.search.is_some());
+        let searching = w
+            .docs
+            .values()
+            .any(|d| d.search.is_some() || d.contents.is_some());
         if queue.is_empty() && !searching {
             match rx.recv() {
                 Ok(r) => queue.push_back(r),
@@ -105,7 +114,18 @@ pub fn run(
                 });
             }
         } else if searching {
-            w.search_step();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !w.search_step() {
+                    w.contents_step();
+                }
+            }));
+            if result.is_err() {
+                tracing::error!("background job panicked");
+                for d in w.docs.values_mut() {
+                    d.search = None;
+                    d.contents = None;
+                }
+            }
         }
     }
     w.docs.clear();
@@ -235,6 +255,14 @@ impl Worker {
                     d.search = None;
                 }
             }
+            Request::AnalyzeContents { id, generation } => {
+                if let Some(d) = self.docs.get_mut(&id) {
+                    d.contents = Some(ContentsJob {
+                        generation,
+                        next_page: 0,
+                    });
+                }
+            }
             Request::Edit { id, op } => self.edit(id, op),
             Request::Undo { id } => self.undo_redo(id, true),
             Request::Redo { id } => self.undo_redo(id, false),
@@ -315,6 +343,7 @@ impl Worker {
                     saved_state: state,
                     history: History::new(history_limit),
                     search: None,
+                    contents: None,
                 };
                 let info = d.info();
                 self.docs.insert(id, d);
@@ -346,6 +375,7 @@ impl Worker {
                     saved_state: 0,
                     history: History::new(50),
                     search: None,
+                    contents: None,
                 };
                 let info = d.info();
                 self.docs.insert(id, d);
@@ -389,6 +419,8 @@ impl Worker {
             // Results may have moved; the UI re-issues searches on change.
             d.search = None;
         }
+        // Page text may have changed; the UI re-analyzes on the new revision.
+        d.contents = None;
         let ev = Event::Changed {
             id,
             info: d.info(),
@@ -448,7 +480,8 @@ impl Worker {
         }
     }
 
-    fn search_step(&mut self) {
+    /// Runs one slice of a pending search; false when there was none.
+    fn search_step(&mut self) -> bool {
         let start = Instant::now();
         let mut out = Vec::new();
         for (id, d) in &mut self.docs {
@@ -478,7 +511,39 @@ impl Worker {
             }
             break; // one document per slice keeps latency low
         }
+        let ran = !out.is_empty();
         for e in out {
+            self.emit(e);
+        }
+        ran
+    }
+
+    fn contents_step(&mut self) {
+        let start = Instant::now();
+        let mut out = None;
+        for (id, d) in &mut self.docs {
+            let Some(job) = &mut d.contents else { continue };
+            let total = d.doc.pages().len() as usize;
+            let mut lines = Vec::new();
+            while job.next_page < total && start.elapsed() < SEARCH_SLICE {
+                lines.extend(extract::page_lines(&d.doc, job.next_page));
+                job.next_page += 1;
+            }
+            let done = job.next_page >= total;
+            out = Some(Event::ContentsProgress {
+                id: *id,
+                generation: job.generation,
+                lines,
+                analyzed: job.next_page,
+                total,
+                done,
+            });
+            if done {
+                d.contents = None;
+            }
+            break;
+        }
+        if let Some(e) = out {
             self.emit(e);
         }
     }

@@ -39,6 +39,21 @@ pub struct OutlineNode {
     pub children: Vec<OutlineNode>,
 }
 
+/// One line of page text with the typography needed to spot headings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextLine {
+    pub page: usize,
+    pub text: String,
+    /// Box in view space (points, y down).
+    pub rect: Rect,
+    /// Most common font size on the line, in points.
+    pub font_size: f32,
+    /// Most of the line's characters are set in a bold font.
+    pub bold: bool,
+    /// Visible characters on the line.
+    pub chars: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LinkTarget {
     Page(usize),

@@ -10,7 +10,7 @@ use pdf_engine_pdfium::{Engine, Event, Request};
 
 use crate::commands::Command;
 use crate::document::{DocTab, PageTexture, Selected};
-use crate::settings::{DocMemory, ReadingMode, STORAGE_KEY, Settings, Theme};
+use crate::settings::{DocMemory, ReadingMode, STORAGE_KEY, Settings, SidebarTab, Theme};
 use crate::tools::Tool;
 use crate::ui::dialogs::Dialog;
 
@@ -44,6 +44,10 @@ pub struct ReaderApp {
     last_title: String,
     allow_close: bool,
     applied_theme: Option<Theme>,
+    #[cfg(feature = "local-ai")]
+    pub topic_job: Option<crate::ai::TopicJob>,
+    #[cfg(feature = "local-ai")]
+    pub ai_download: Option<crate::ai::Download>,
 }
 
 impl ReaderApp {
@@ -90,6 +94,10 @@ impl ReaderApp {
             last_title: String::new(),
             allow_close: false,
             applied_theme: None,
+            #[cfg(feature = "local-ai")]
+            topic_job: None,
+            #[cfg(feature = "local-ai")]
+            ai_download: None,
         };
 
         let restore: Vec<PathBuf> = if files.is_empty() && app.settings.restore_session {
@@ -533,6 +541,36 @@ impl ReaderApp {
                     tab.go_to(page, at);
                 }
             }
+            Event::ContentsProgress {
+                id,
+                generation,
+                lines,
+                analyzed,
+                total,
+                done,
+            } => {
+                let Some(tab) = self.tab_by_id(id) else {
+                    return;
+                };
+                let c = &mut tab.contents;
+                if generation != c.generation {
+                    return;
+                }
+                c.lines.extend(lines);
+                c.analyzed = analyzed;
+                c.total = total;
+                c.done = done;
+                if done {
+                    let sizes = tab
+                        .info
+                        .as_ref()
+                        .map(|i| i.page_sizes.clone())
+                        .unwrap_or_default();
+                    tab.contents.result =
+                        pdf_core::toc::build_contents(&tab.contents.lines, &sizes);
+                    tab.contents.refresh_view();
+                }
+            }
             Event::Changed {
                 id,
                 info,
@@ -573,6 +611,122 @@ impl ReaderApp {
             }
             Event::TaskDone { message } => self.toast(message),
             Event::Failed { error, .. } => self.toast_error(error.to_string()),
+        }
+    }
+
+    /// Starts (or restarts) automatic contents detection for the active tab.
+    pub fn analyze_contents(&mut self) {
+        #[cfg(feature = "local-ai")]
+        if self.topic_job.as_ref().map(|j| j.doc) == self.tab().map(|t| t.id) {
+            self.topic_job = None;
+        }
+        let Some(tab) = self.tab_mut() else { return };
+        let c = &mut tab.contents;
+        c.generation += 1;
+        c.revision = Some(tab.revision);
+        c.lines.clear();
+        c.result.clear();
+        c.topics.clear();
+        c.view.clear();
+        c.analyzed = 0;
+        c.done = false;
+        let req = Request::AnalyzeContents {
+            id: tab.id,
+            generation: c.generation,
+        };
+        self.send(req);
+    }
+
+    /// Writes the detected contents into the PDF as bookmarks, asking first
+    /// when that would replace existing ones.
+    pub fn save_contents_as_bookmarks(&mut self) {
+        let Some(tab) = self.tab() else { return };
+        let outline = tab.contents.outline();
+        if outline.is_empty() {
+            self.toast("No automatic contents to save yet");
+            return;
+        }
+        let existing = tab.info.as_ref().map_or(0, |i| count_nodes(&i.outline));
+        if existing > 0 {
+            self.dialog = Some(Dialog::ConfirmBookmarks { outline, existing });
+        } else {
+            self.edit(EditOp::SetOutline { outline });
+        }
+    }
+
+    /// Asks the local AI for topic titles of pages without headings.
+    #[cfg(feature = "local-ai")]
+    pub fn start_topics(&mut self, ctx: &egui::Context) {
+        if !crate::ai::installed() {
+            self.dialog = Some(Dialog::LocalAi { then_title: true });
+            return;
+        }
+        if self.topic_job.is_some() {
+            return;
+        }
+        let prepared = {
+            let Some(tab) = self.tab_mut() else { return };
+            let (id, page_count) = (tab.id, tab.page_count());
+            let c = &mut tab.contents;
+            if !c.done {
+                Err("Wait for the contents analysis to finish")
+            } else {
+                let pages = pdf_core::toc::topic_pages(&c.result, page_count, MAX_TOPIC_PAGES);
+                if pages.is_empty() {
+                    Err("Every section already has headings")
+                } else {
+                    c.topics.clear();
+                    c.refresh_view();
+                    let texts: Vec<(usize, String)> = pages
+                        .iter()
+                        .map(|&p| {
+                            let text = c
+                                .lines
+                                .iter()
+                                .filter(|l| l.page == p)
+                                .map(|l| l.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            (p, text)
+                        })
+                        .collect();
+                    Ok((id, texts))
+                }
+            }
+        };
+        match prepared {
+            Ok((id, texts)) => {
+                self.topic_job = Some(crate::ai::TopicJob::start(id, texts, ctx.clone()));
+            }
+            Err(message) => self.toast(message),
+        }
+    }
+
+    #[cfg(feature = "local-ai")]
+    fn poll_topics(&mut self) {
+        use crate::ai::TopicUpdate;
+        let Some(job) = &mut self.topic_job else {
+            return;
+        };
+        let doc = job.doc;
+        for update in job.poll() {
+            match update {
+                TopicUpdate::Ready => {}
+                TopicUpdate::Title { page, title } => {
+                    if let Some(tab) = self.tab_by_id(doc) {
+                        tab.contents.topics.push((page, title));
+                        tab.contents.refresh_view();
+                    }
+                }
+                TopicUpdate::Finished => {
+                    self.topic_job = None;
+                    self.toast("Topic titles added");
+                }
+                TopicUpdate::Failed(e) => {
+                    self.topic_job = None;
+                    self.toast_error(format!("Local AI failed: {e}"));
+                }
+            }
         }
     }
 
@@ -675,6 +829,17 @@ impl ReaderApp {
             }
             Print => self.print(),
             Properties => self.dialog = Some(Dialog::Properties),
+            ShowContents => {
+                self.settings.show_sidebar = true;
+                self.settings.sidebar_tab = SidebarTab::Contents;
+            }
+            SaveContentsAsBookmarks => self.save_contents_as_bookmarks(),
+            #[cfg(feature = "local-ai")]
+            AddTopicTitles => self.start_topics(ctx),
+            #[cfg(feature = "local-ai")]
+            LocalAiModel => self.dialog = Some(Dialog::LocalAi { then_title: false }),
+            #[cfg(not(feature = "local-ai"))]
+            AddTopicTitles | LocalAiModel => {}
             Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
 
             Undo => {
@@ -1231,6 +1396,8 @@ impl eframe::App for ReaderApp {
         self.handle_dropped_files(&ctx);
         self.handle_close_request(&ctx);
         self.handle_shortcuts(&ctx);
+        #[cfg(feature = "local-ai")]
+        self.poll_topics();
         self.check_disk_changes();
         self.evict_annotations_cache();
 
@@ -1262,4 +1429,13 @@ impl eframe::App for ReaderApp {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.extreme_bg_color.to_normalized_gamma_f32()
     }
+}
+
+/// Pages titled by the local AI in one run.
+#[cfg(feature = "local-ai")]
+const MAX_TOPIC_PAGES: usize = 300;
+
+/// Number of entries in an outline tree.
+pub fn count_nodes(nodes: &[pdf_core::OutlineNode]) -> usize {
+    nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
 }

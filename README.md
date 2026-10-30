@@ -12,6 +12,12 @@ It ships as **one self-contained executable** (PDFium is embedded) and as a **on
 - Tabs, drag-and-drop, recent files, session restore (open tabs, page, zoom and view per file)
 - Continuous, single-page and two-page views; fit width, fit page, custom zoom (Ctrl+wheel, anchored at the pointer)
 - Thumbnails, outline (table of contents), annotation list and search results in the sidebar
+- Automatic contents: a built-in heading detector lists chapters and sections, with page links,
+  even for PDFs without bookmarks (it also reads printed "Contents" pages). The result can be
+  saved into the PDF as real bookmarks
+- Optional local AI topic titles for long stretches without headings, from a small language model
+  (Qwen2.5-0.5B-Instruct, about 500 MB) that is downloaded only when you ask and runs on your
+  CPU; page text never leaves the computer
 - Incremental full-text search with case and whole-word options
 - Text selection and copy, internal and external links, back/forward history
 - Light and dark UI; normal, night and sepia reading modes
@@ -73,8 +79,11 @@ At runtime the library is searched for next to the executable, in `vendor/pdfium
 cargo xtask dist
 ```
 
-This builds `dist/pdfreader` (or `pdfreader.exe`) with the `bundled-pdfium` feature, so PDFium is
-embedded and extracted to the user data directory on first run. If
+This builds `dist/pdfreader` (or `pdfreader.exe`) with the `bundled-pdfium` and `local-ai` features,
+so PDFium is embedded and extracted to the user data directory on first run. The AI model itself is
+never bundled; `local-ai` only adds the code that downloads and runs it. It also builds
+`dist/pdfreader-ai(.exe)`, a helper that runs the model with AVX2 enabled (about three times
+faster); the app uses it when the CPU supports AVX2 and runs the model itself otherwise. If
 [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) is installed
 (`cargo install cargo-packager --locked`), it also builds the NSIS installer into `dist/`.
 
@@ -82,10 +91,11 @@ embedded and extracted to the user data directory on first run. If
 
 ```
 crates/
+  pdf-ai/              optional local AI: topic titles from a small language model, plus the AVX2 helper binary
   pdf-core/            engine-independent model: geometry, layout and zoom math, text selection, edit ops, undo history
   pdf-engine-pdfium/   PDFium backend running on a dedicated worker thread (render, search, edit, save)
   pdfreader-app/       the egui application
-xtask/                 developer tasks (fetch-pdfium, dist)
+xtask/                 developer tasks (fetch-pdfium, dist, train-toc)
 assets/                icons and bundled fonts
 ```
 
@@ -121,6 +131,11 @@ dropped, and searches run incrementally and can be cancelled.
 - Text import uses a single monospace font (Hack), which covers Latin, Greek and Cyrillic;
   other scripts such as CJK show as missing glyphs. Markdown is imported as plain text.
 - There is no conversion from Office documents or HTML.
+- Automatic contents rely on the text layer: scanned PDFs without text need OCR, which is not
+  supported. Headings are found from typography, numbering and printed contents pages, so
+  headings that look exactly like body text can be missed.
+- Local AI topic titles are approximate, work best in English and take about 5 seconds per page
+  on a recent desktop CPU, or 15–20 seconds on CPUs without AVX2 (at most 300 pages per run).
 
 ## Contributing
 
@@ -143,5 +158,7 @@ additional terms or conditions.
 ### Third-party components
 
 - PDFium: BSD-3-Clause and Apache-2.0, © The PDFium Authors (binaries from bblanchon/pdfium-binaries)
+- Qwen2.5-0.5B-Instruct model (optional download, not distributed with the app): Apache-2.0,
+  © Alibaba Cloud, from [Hugging Face](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF)
 - Phosphor Icons font: MIT (see [assets/fonts/README.md](assets/fonts/README.md))
 - Rust crate dependencies: run `cargo deny list` to see their licenses

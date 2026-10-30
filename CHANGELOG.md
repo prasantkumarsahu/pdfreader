@@ -13,6 +13,16 @@ All notable changes to this project are documented here. The format follows
   Created documents open as unsaved "Untitled" tabs; Save asks where to write them.
 - File → New menu, welcome-screen buttons and the shortcuts Ctrl+N, Ctrl+Shift+N and Ctrl+Alt+V.
 - Dropping images or text files on the window opens the Create PDF dialog with them.
+- Contents (auto) sidebar tab: chapters and sections detected from the text layout or a printed
+  contents page, with page links, and a button to save them as PDF bookmarks (undoable).
+- Optional local AI (`local-ai` feature, on in release builds): topic titles for long sections
+  without headings, from Qwen2.5-0.5B-Instruct downloaded on request and verified by checksum.
+  On CPUs with AVX2 it runs in the bundled `pdfreader-ai` helper, about three times faster.
+- `cargo xtask train-toc <dir>` refits the heading detector's weights on PDFs that have bookmarks.
+
+### Fixed
+
+- The outline (bookmarks) tab no longer leaves out the first bookmark at each level.
 
 ## [0.1.0]
 
