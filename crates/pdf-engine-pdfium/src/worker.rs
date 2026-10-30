@@ -11,6 +11,7 @@ use pdfium_render::prelude::*;
 
 use crate::convert::{bitmap_to_rgba, map_err};
 use crate::edit::{self, Outcome};
+use crate::lopdf_ops::{self, AnnotColors};
 use crate::{EditState, Event, RenderMode, Request, extract};
 
 /// Upper bound on a single rendered bitmap (pixels), to bound memory use.
@@ -46,6 +47,9 @@ struct OpenDoc {
     history: History<Snapshot>,
     search: Option<SearchJob>,
     contents: Option<ContentsJob>,
+    /// Annotation colours for `state`, read with lopdf (see
+    /// [`lopdf_ops::annotation_colors`]); `None` until a page needs them.
+    annot_colors: Option<(u64, Arc<AnnotColors>)>,
 }
 
 impl OpenDoc {
@@ -214,9 +218,10 @@ impl Worker {
                 page,
                 revision: _,
             } => {
+                let colors = self.annotation_colors(id, Some(page));
                 let Some(d) = self.docs.get(&id) else { return };
                 let revision = d.revision;
-                match extract::page_detail(&d.doc, page) {
+                match extract::page_detail(&d.doc, page, &colors) {
                     Ok(detail) => self.emit(Event::Detail {
                         id,
                         page,
@@ -227,8 +232,9 @@ impl Worker {
                 }
             }
             Request::Annotations { id } => {
+                let colors = self.annotation_colors(id, None);
                 let Some(d) = self.docs.get(&id) else { return };
-                let list = extract::all_annotations(&d.doc);
+                let list = extract::all_annotations(&d.doc, &colors);
                 self.emit(Event::Annotations {
                     id,
                     revision: d.revision,
@@ -344,6 +350,7 @@ impl Worker {
                     history: History::new(history_limit),
                     search: None,
                     contents: None,
+                    annot_colors: None,
                 };
                 let info = d.info();
                 self.docs.insert(id, d);
@@ -376,6 +383,7 @@ impl Worker {
                     history: History::new(50),
                     search: None,
                     contents: None,
+                    annot_colors: None,
                 };
                 let info = d.info();
                 self.docs.insert(id, d);
@@ -478,6 +486,34 @@ impl Worker {
                 image,
             });
         }
+    }
+
+    /// Annotation colours of the current content, parsed only when `page`
+    /// (or any page, for `None`) has markup to show and then cached.
+    fn annotation_colors(&mut self, id: DocId, page: Option<usize>) -> Arc<AnnotColors> {
+        let Some(d) = self.docs.get_mut(&id) else {
+            return Arc::default();
+        };
+        if let Some((state, colors)) = &d.annot_colors
+            && *state == d.state
+        {
+            return colors.clone();
+        }
+        if !extract::has_markup(&d.doc, page) {
+            return Arc::default();
+        }
+        let colors = d
+            .doc
+            .save_to_bytes()
+            .map_err(map_err)
+            .and_then(|bytes| lopdf_ops::annotation_colors(&bytes))
+            .unwrap_or_else(|e| {
+                tracing::debug!(%e, "annotation colours unavailable");
+                AnnotColors::default()
+            });
+        let colors = Arc::new(colors);
+        d.annot_colors = Some((d.state, colors.clone()));
+        colors
     }
 
     /// Runs one slice of a pending search; false when there was none.

@@ -587,3 +587,94 @@ fn automatic_contents_and_bookmarks() {
 
     engine.send(Request::Shutdown);
 }
+
+/// Reading or changing an annotation's colour must not crash PDFium: annotations
+/// without `/C`, and rendered ones with an appearance stream, used to.
+#[test]
+fn annotation_colors_do_not_crash() {
+    let _guard = lock();
+    let dir = temp_dir().join("annot-colors");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("stamp.pdf");
+    {
+        let pdfium = pdf_engine_pdfium::shared_pdfium().expect("PDFium");
+        let mut doc = pdfium.create_new_pdf().expect("new pdf");
+        let mut page = doc
+            .pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4())
+            .expect("page");
+        page.annotations_mut()
+            .create_stamp_annotation()
+            .expect("stamp");
+        doc.save_to_file(&path).expect("save");
+    }
+
+    let engine = Engine::start(None, || {}).expect("engine");
+    let id = DocId(30);
+    engine.send(Request::Open {
+        id,
+        path,
+        password: None,
+    });
+    wait(&engine, |e| matches!(e, Event::Opened { .. }).then_some(()));
+    engine.send(Request::Detail {
+        id,
+        page: 0,
+        revision: 0,
+    });
+    let detail = wait(&engine, |e| match e {
+        Event::Detail { detail, .. } => Some(detail),
+        _ => None,
+    });
+    assert_eq!(detail.annotations.len(), 1);
+    assert_eq!(detail.annotations[0].color, None);
+
+    // Draw a highlight, render it (PDFium writes its appearance), then recolour it.
+    engine.send(Request::Edit {
+        id,
+        op: EditOp::AddMarkup {
+            page: 0,
+            kind: MarkupKind::Highlight,
+            rects: vec![Rect::from_xywh(100.0, 100.0, 200.0, 20.0)],
+            color: Color::YELLOW,
+            note: String::new(),
+        },
+    });
+    changed(&engine);
+    engine.send(Request::Render {
+        id,
+        page: 0,
+        scale: 1.0,
+        mode: RenderMode::Normal,
+        revision: 1,
+    });
+    wait(&engine, |e| {
+        matches!(e, Event::Rendered { .. }).then_some(())
+    });
+    let blue = Color::rgb(0, 120, 255);
+    engine.send(Request::Edit {
+        id,
+        op: EditOp::UpdateAnnotation {
+            page: 0,
+            index: 1,
+            contents: Some("recoloured".into()),
+            color: Some(blue),
+            rect: None,
+        },
+    });
+    changed(&engine);
+    engine.send(Request::Detail {
+        id,
+        page: 0,
+        revision: 0,
+    });
+    let detail = wait(&engine, |e| match e {
+        Event::Detail { detail, .. } => Some(detail),
+        _ => None,
+    });
+    let highlight = &detail.annotations[1];
+    assert_eq!(highlight.color, Some(blue));
+    assert_eq!(highlight.contents, "recoloured");
+
+    engine.send(Request::Shutdown);
+}

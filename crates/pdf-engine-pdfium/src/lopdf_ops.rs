@@ -1,8 +1,10 @@
 //! Structural edits PDFium has no API for, done on the serialized document
 //! with `lopdf` and then reloaded into PDFium.
 
+use std::collections::HashMap;
+
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
-use pdf_core::{OutlineNode, PdfError};
+use pdf_core::{Color, OutlineNode, PdfError};
 
 const INHERITABLE: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
 
@@ -202,6 +204,144 @@ fn add_outline_items(
         doc.objects.insert(ids[i], Object::Dictionary(item));
     }
     (ids.first().copied(), ids.last().copied())
+}
+
+// Annotation colours are read and written here because pdfium-render 0.9's
+// `stroke_color()` / `set_stroke_color()` fall back to page-object calls on
+// the annotation handle when PDFium refuses (no `/C` entry, or an appearance
+// stream already exists, as after the first render), which crashes PDFium.
+
+/// Annotation subtypes PDFium redraws from `/C` when they have no appearance stream.
+const REGENERATED_APPEARANCE: [&[u8]; 9] = [
+    b"Circle",
+    b"Highlight",
+    b"Ink",
+    b"Popup",
+    b"Square",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Text",
+    b"Underline",
+];
+
+/// Annotation colours keyed by (page index, index in the page's `/Annots`
+/// array), which is how PDFium numbers annotations.
+pub type AnnotColors = HashMap<(usize, usize), Color>;
+
+/// The `/C` colour of every annotation that has one.
+pub fn annotation_colors(bytes: &[u8]) -> Result<AnnotColors, PdfError> {
+    let doc = load(bytes)?;
+    let mut out = HashMap::new();
+    for (page, page_id) in doc.get_pages().into_values().enumerate() {
+        for (index, annot) in page_annots(&doc, page_id).iter().enumerate() {
+            let dict = match annot {
+                Object::Reference(id) => doc.get_dictionary(*id).ok(),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
+            if let Some(color) = dict
+                .and_then(|d| d.get(b"C").ok())
+                .and_then(|c| color_of(&doc, c))
+            {
+                out.insert((page, index), color);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Sets the colour, and optionally the comment and rectangle (PDF user
+/// space: left, bottom, right, top), of annotation `index` on `page`.
+pub fn update_annotation(
+    bytes: &[u8],
+    page: usize,
+    index: usize,
+    color: Color,
+    contents: Option<&str>,
+    rect: Option<[f32; 4]>,
+) -> Result<Vec<u8>, PdfError> {
+    let mut doc = load(bytes)?;
+    let page_id = *doc
+        .get_pages()
+        .values()
+        .nth(page)
+        .ok_or_else(|| PdfError::Other(format!("page {} not found", page + 1)))?;
+    let annot = page_annots(&doc, page_id)
+        .get(index)
+        .cloned()
+        .ok_or_else(|| PdfError::Other("annotation not found".into()))?;
+    let Object::Reference(annot_id) = annot else {
+        return Err(PdfError::Unsupported(
+            "this annotation is stored inline and cannot be edited".into(),
+        ));
+    };
+    let dict = doc
+        .get_dictionary_mut(annot_id)
+        .map_err(|e| PdfError::Other(format!("invalid annotation: {e}")))?;
+    let channel = |v: u8| Object::Real(f32::from(v) / 255.0);
+    dict.set(
+        "C",
+        vec![channel(color.r), channel(color.g), channel(color.b)],
+    );
+    let regenerated = dict
+        .get(b"Subtype")
+        .and_then(Object::as_name)
+        .is_ok_and(|s| REGENERATED_APPEARANCE.contains(&s));
+    if regenerated {
+        // The old appearance still has the old colour; PDFium draws a new one.
+        dict.remove(b"AP");
+    }
+    if let Some(text) = contents {
+        dict.set("Contents", text_string(text));
+    }
+    if let Some(r) = rect {
+        dict.set(
+            "Rect",
+            r.iter().map(|v| Object::Real(*v)).collect::<Vec<_>>(),
+        );
+    }
+    save(doc)
+}
+
+/// Entries of a page's `/Annots` array (a direct array or a reference to one).
+fn page_annots(doc: &Document, page_id: ObjectId) -> Vec<Object> {
+    let Ok(page) = doc.get_dictionary(page_id) else {
+        return Vec::new();
+    };
+    match page.get(b"Annots") {
+        Ok(Object::Array(a)) => a.clone(),
+        Ok(Object::Reference(id)) => doc
+            .get_object(*id)
+            .and_then(Object::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// A `/C` array: empty (transparent), gray, RGB or CMYK components in 0..1.
+fn color_of(doc: &Document, c: &Object) -> Option<Color> {
+    let c = match c {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        c => c,
+    };
+    let v: Vec<f32> = c
+        .as_array()
+        .ok()?
+        .iter()
+        .map(|o| o.as_float().unwrap_or(0.0).clamp(0.0, 1.0))
+        .collect();
+    let byte = |x: f32| (x * 255.0).round() as u8;
+    match v[..] {
+        [g] => Some(Color::rgb(byte(g), byte(g), byte(g))),
+        [r, g, b] => Some(Color::rgb(byte(r), byte(g), byte(b))),
+        [c, m, y, k] => Some(Color::rgb(
+            byte((1.0 - c) * (1.0 - k)),
+            byte((1.0 - m) * (1.0 - k)),
+            byte((1.0 - y) * (1.0 - k)),
+        )),
+        _ => None,
+    }
 }
 
 /// PDF text string: PDFDocEncoding-compatible ASCII as-is, otherwise UTF-16BE with BOM.

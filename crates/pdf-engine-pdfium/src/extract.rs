@@ -4,6 +4,7 @@ use pdf_core::*;
 use pdfium_render::prelude::*;
 
 use crate::convert::from_color;
+use crate::lopdf_ops::AnnotColors;
 use crate::xform::PageXform;
 
 const MAX_OUTLINE_NODES: usize = 20_000;
@@ -95,8 +96,26 @@ fn annot_kind(t: PdfPageAnnotationType) -> AnnotKind {
     }
 }
 
-/// User-visible annotations across the document (links, widgets and popups excluded).
-pub fn all_annotations(doc: &PdfDocument<'_>) -> Vec<AnnotationInfo> {
+/// Whether `page` (or any page, for `None`) has user markup annotations,
+/// the ones whose colour is shown.
+pub fn has_markup(doc: &PdfDocument<'_>, page: Option<usize>) -> bool {
+    let pages = doc.pages();
+    let indices = match page {
+        Some(p) => p..p + 1,
+        None => 0..pages.len() as usize,
+    };
+    indices.into_iter().any(|i| {
+        pages.get(i as PdfPageIndex).is_ok_and(|p| {
+            p.annotations()
+                .iter()
+                .any(|a| annot_kind(a.annotation_type()).is_user_markup())
+        })
+    })
+}
+
+/// User-visible annotations across the document (links, widgets and popups
+/// excluded). `colors` comes from [`crate::lopdf_ops::annotation_colors`].
+pub fn all_annotations(doc: &PdfDocument<'_>, colors: &AnnotColors) -> Vec<AnnotationInfo> {
     let mut out = Vec::new();
     for (index, page) in doc.pages().iter().enumerate() {
         let xf = PageXform::for_page(&page);
@@ -111,7 +130,7 @@ pub fn all_annotations(doc: &PdfDocument<'_>) -> Vec<AnnotationInfo> {
                 kind,
                 rect: a.bounds().map(|r| xf.rect_to_view(&r)).unwrap_or_default(),
                 contents: a.contents().unwrap_or_default(),
-                color: a.stroke_color().ok().map(from_color),
+                color: colors.get(&(index, i)).copied(),
             });
         }
         if out.len() > 50_000 {
@@ -121,7 +140,13 @@ pub fn all_annotations(doc: &PdfDocument<'_>) -> Vec<AnnotationInfo> {
     out
 }
 
-pub fn page_detail(doc: &PdfDocument<'_>, index: usize) -> Result<PageDetail, PdfError> {
+/// Text, links, annotations, form fields and objects of one page. `colors`
+/// comes from [`crate::lopdf_ops::annotation_colors`].
+pub fn page_detail(
+    doc: &PdfDocument<'_>,
+    index: usize,
+    colors: &AnnotColors,
+) -> Result<PageDetail, PdfError> {
     let page = doc
         .pages()
         .get(index as PdfPageIndex)
@@ -175,7 +200,7 @@ pub fn page_detail(doc: &PdfDocument<'_>, index: usize) -> Result<PageDetail, Pd
             kind,
             rect,
             contents: a.contents().unwrap_or_default(),
-            color: a.stroke_color().ok().map(from_color),
+            color: colors.get(&(index, i)).copied(),
         });
     }
 

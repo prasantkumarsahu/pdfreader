@@ -200,12 +200,37 @@ pub fn apply(ctx: &Ctx<'_>, doc: &mut Doc, op: &EditOp) -> Result<Outcome, PdfEr
         } => {
             let p = page_of(doc, *page)?;
             let xf = PageXform::for_page(&p);
+            if let Some(c) = color {
+                // Not `set_stroke_color()`: it crashes PDFium on annotations
+                // that already have an appearance stream (see lopdf_ops).
+                let rect = rect.map(|r| {
+                    let r = xf.rect_to_pdf(&r);
+                    [
+                        r.left().value,
+                        r.bottom().value,
+                        r.right().value,
+                        r.top().value,
+                    ]
+                });
+                drop(p);
+                let bytes = doc.save_to_bytes().map_err(map_err)?;
+                let updated = lopdf_ops::update_annotation(
+                    &bytes,
+                    *page,
+                    *index,
+                    *c,
+                    contents.as_deref(),
+                    rect,
+                )?;
+                return Ok(Outcome::Replace(Box::new(
+                    ctx.pdfium
+                        .load_pdf_from_byte_vec(updated, ctx.password)
+                        .map_err(map_err)?,
+                )));
+            }
             let mut a = p.annotations().get(*index).map_err(map_err)?;
             if let Some(c) = contents {
                 a.set_contents(c).map_err(map_err)?;
-            }
-            if let Some(c) = color {
-                a.set_stroke_color(convert::color(*c)).map_err(map_err)?;
             }
             if let Some(r) = rect {
                 a.set_bounds(xf.rect_to_pdf(r)).map_err(map_err)?;
