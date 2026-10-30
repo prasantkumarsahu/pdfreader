@@ -23,6 +23,9 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - The outline (bookmarks) tab no longer leaves out the first bookmark at each level.
+- Opening a PDF with an annotation that has no colour (such as a stamp) no longer crashes the
+  app, and neither does recolouring a highlight or shape after it has been drawn.
+- Resizing the sidebar works on the Outline and Contents (auto) tabs.
 
 ## [0.1.0]
 
